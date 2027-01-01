@@ -6,6 +6,7 @@ are plain dicts following the v0.3 collector contract.
 
 import json
 import os
+import re
 import subprocess
 import uuid
 from datetime import datetime, timezone
@@ -38,6 +39,14 @@ class CollectorError(Exception):
     """A check could not be completed."""
 
 
+def _short_error(stderr: str) -> str:
+    """Keep PowerShell's message and drop its source-position details."""
+    text = re.split(r"\r?\n(?:At line:|\s*\+ )", stderr.strip(), maxsplit=1)[0]
+    text = " ".join(text.split())
+    inner = re.search(r'Exception calling .*? argument\(s\): "(.+)"$', text)
+    return (inner.group(1) if inner else text)[:300] or "PowerShell failed"
+
+
 def run_powershell(command: str) -> Any:
     """Run a fixed command and return its parsed JSON output."""
     # Full path, so a planted powershell.exe earlier in PATH is not used.
@@ -57,7 +66,7 @@ def run_powershell(command: str) -> Any:
     except (OSError, subprocess.SubprocessError) as exc:
         raise CollectorError(f"PowerShell did not run: {exc}") from exc
     if result.returncode != 0:
-        raise CollectorError(result.stderr.strip()[:500] or "PowerShell failed")
+        raise CollectorError(_short_error(result.stderr))
     try:
         return json.loads(result.stdout)
     except ValueError as exc:
