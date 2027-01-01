@@ -48,8 +48,9 @@ def run_powershell(command: str) -> Any:
     try:
         result = subprocess.run(
             [exe, "-NoProfile", "-NonInteractive", "-Command",
-             "$ErrorActionPreference='Stop'; " + command],
-            capture_output=True, text=True, errors="replace",
+             "$ErrorActionPreference='Stop'; [Console]::OutputEncoding="
+             "New-Object Text.UTF8Encoding $false; " + command],
+            capture_output=True, encoding="utf-8-sig", errors="replace",
             timeout=TIMEOUT_SECONDS,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
