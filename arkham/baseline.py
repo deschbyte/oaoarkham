@@ -72,6 +72,13 @@ def learn_new_kinds(baseline: Snapshot, current: Snapshot) -> Snapshot:
     return {**current, **baseline}
 
 
+def accept(baseline: Snapshot, current: Snapshot, kind: str,
+           resource_id: str) -> Snapshot:
+    """Return a copy of the baseline with one current resource marked normal."""
+    return {**baseline, kind: {**baseline.get(kind, {}),
+                               resource_id: current[kind][resource_id]}}
+
+
 def load(path: str) -> Optional[Snapshot]:
     """Return the stored baseline, or None if there is none yet.
 
