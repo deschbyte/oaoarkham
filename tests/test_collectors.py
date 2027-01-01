@@ -105,6 +105,21 @@ class PowerShellTests(unittest.TestCase):
         self.assertEqual(
             self.run_with(return_value=self.result(out='{"a": 1}')), {"a": 1})
 
+    def test_error_text_is_short(self):
+        denied = ('New-Object : Exception calling ".ctor" with "1" '
+                  'argument(s): "Attempted to perform an unauthorized '
+                  'operation."\nAt line:1 char:258\n+ ... on=$true;\n'
+                  '    + CategoryInfo : InvalidOperation')
+        for stderr, expected in (
+            (denied, "Attempted to perform an unauthorized operation."),
+            ("Get-Thing : Not found\nAt line:1 char:1", "Get-Thing : Not found"),
+            ("", "PowerShell failed"),
+        ):
+            with self.subTest(expected=expected):
+                with self.assertRaises(ps.CollectorError) as caught:
+                    self.run_with(return_value=self.result(1, err=stderr))
+                self.assertEqual(str(caught.exception), expected)
+
     def test_failures_become_collector_errors(self):
         for kwargs in (
             {"return_value": self.result(code=1, err="denied")},
