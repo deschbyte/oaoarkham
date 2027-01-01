@@ -22,6 +22,25 @@ class EngineTests(unittest.TestCase):
             rows.append(row)
         return self.engine.process_scan(rows, summary)
 
+    def test_distinct_log_event_reopens_once(self):
+        fields = dict(source='windows-event-log', category='behavior')
+        aid, = self.scan(0, ['clear'], **fields)
+        self.engine.acknowledge(aid)
+        self.assertFalse(self.scan(1, ['clear'], sourceEventId='0', **fields))
+        self.assertEqual(self.engine.alerts[aid]['status'], 'acknowledged')
+        self.assertEqual(self.scan(2, ['clear'], **fields), [aid])
+        self.assertEqual(self.engine.alerts[aid]['status'], 'open')
+        self.assertEqual(self.engine.alerts[aid]['occurrences'], 2)
+        self.assertFalse(self.scan(3, ['clear'], **fields))
+
+    def test_other_repeats_stay_acknowledged(self):
+        for source, category in [('persistence', 'behavior'), ('windows-event-log', 'configuration')]:
+            fields = dict(source=source, category=category)
+            aid, = self.scan(0, [source], **fields)
+            self.engine.acknowledge(aid)
+            self.assertFalse(self.scan(1, [source], **fields))
+            self.assertEqual(self.engine.alerts[aid]['status'], 'acknowledged')
+
     def test_partial_only_clears_completed(self):
         fw, av = self.scan(0, ['fw', 'av'])
         self.scan(1, completed=['fw', 'av'], status='failed')

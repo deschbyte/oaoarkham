@@ -124,7 +124,12 @@ class AlertEngine:
         alert = validate_alert(alert)
         self._seen.add(ref)
         self.alerts[alert['alertId']] = self._active[key] = alert
-        if not old or alert['severity'] != old['severity']:
+        # A distinct log record is a new occurrence, unlike repeated state scans.
+        # The source-event replay check above runs before this decision.
+        repeat_event = (alert['status'] == 'acknowledged'
+                        and row['source'] == 'windows-event-log'
+                        and row['category'] == 'behavior')
+        if not old or repeat_event or alert['severity'] != old['severity']:
             alert['status'] = 'open'
             return alert['alertId']
         return None
