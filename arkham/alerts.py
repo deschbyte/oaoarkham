@@ -19,25 +19,43 @@ def _score(row):
 
 
 class AlertEngine:
-    def __init__(self, state_rules=()):
+    def __init__(self, state_rules=(), verified_entities=()):
+        self.verified_entities = frozenset(verified_entities)
+        self.incidents = {}
         self.state_rules = set(state_rules)
         self.alerts = {}
         self._active = {}
         self._seen = set()
         self._completed = {}
 
+    def _refresh(self):
+        from .correlation import correlate
+        self.incidents = correlate(self._active.values(), self.verified_entities)
+
     def acknowledge(self, alert_id):
         alert = self.alerts[alert_id]
         if alert['status'] == 'open':
             alert['status'] = 'acknowledged'
+            self._refresh()
 
     def resolve(self, alert_id):
         alert = self.alerts[alert_id]
         if alert['status'] != 'resolved':
-            alert['status'] = 'resolved'
-            del self._active[dedup_key(alert)]
+            self._close(alert)
+            self._refresh()
+
+    def _close(self, alert):
+        alert['status'] = 'resolved'
+        alert['incidentId'] = None
+        del self._active[dedup_key(alert)]
 
     def process_scan(self, findings, summary):
+        """Return notification IDs and refresh the active incidents snapshot."""
+        notify = self._apply_scan(findings, summary)
+        self._refresh()
+        return notify
+
+    def _apply_scan(self, findings, summary):
         """Return new/escalated IDs. Missing or errored checks never clear alerts."""
         s = validate_scan_summary(summary)
         errors = s.get('errors', {})
@@ -73,7 +91,7 @@ class AlertEngine:
                         a['category'] in ('configuration', 'protection_health') and
                         a['lastScanId'] != s['scanId'] and timestamp(a['lastSeen']) < end and
                         dedup_key(a) not in present):
-                    self.resolve(a['alertId'])
+                    self._close(a)
         return notify
 
     def _ingest(self, row):
