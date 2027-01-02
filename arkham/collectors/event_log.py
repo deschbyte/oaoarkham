@@ -5,6 +5,7 @@ only seen if Windows process auditing or Sysmon is on, and command lines only if
 they are being recorded. The first scan starts from now and reads no history.
 """
 
+import copy
 import hashlib
 import re
 import uuid
@@ -25,6 +26,10 @@ BURST_COUNT = 10
 BURST_SECONDS = 600
 MAX_FAILURES = 5000
 MAX_ADDRESSES = 20
+MAX_PROGRAMS = 20
+SPRAY_ACCOUNTS = 5  # different accounts failing from one place in BURST_SECONDS
+MAX_SPRAYED = 1000
+NOT_RECORDED = "not recorded"
 
 LOG_CLEARED = "ARK-BEH-010"
 LOGON_BURST = "ARK-BEH-011"
@@ -36,6 +41,7 @@ BACKUP_DELETE = "ARK-BEH-016"
 DEFENDER_OFF = "ARK-BEH-017"
 AMSI_BYPASS = "ARK-BEH-018"
 DOWNLOAD_RUN = "ARK-BEH-019"
+PASSWORD_SPRAY = "ARK-BEH-020"
 
 # rule: (confidence, ATT&CK technique, logs that can feed it)
 RULES = {
@@ -49,6 +55,23 @@ RULES = {
     DEFENDER_OFF: ("high", "T1562.001", (POWERSHELL, SECURITY, SYSMON)),
     AMSI_BYPASS: ("high", "T1562.001", (POWERSHELL,)),
     DOWNLOAD_RUN: ("medium", "T1059.001", (POWERSHELL,)),
+    PASSWORD_SPRAY: ("medium", "T1110.003", (SECURITY,)),
+}
+
+# Windows status codes for failed logons.
+FAILURE_REASONS = {
+    "0xc0000064": "account does not exist",
+    "0xc000006a": "wrong password",
+    "0xc000006d": "user name or password rejected",
+    "0xc000006e": "account restriction",
+    "0xc000006f": "outside allowed hours",
+    "0xc0000070": "not allowed from this computer",
+    "0xc0000071": "password expired",
+    "0xc0000072": "account disabled",
+    "0xc000015b": "logon type not allowed",
+    "0xc0000193": "account expired",
+    "0xc0000224": "password must be changed",
+    "0xc0000234": "account locked out",
 }
 
 OFFICE = {"winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe"}
@@ -225,33 +248,107 @@ def check_script(event: Dict[str, Any]) -> List[Hit]:
     return hits
 
 
+def _failure_reason(data: Dict[str, str]) -> str:
+    """SubStatus is the precise reason, but is 0x0 when only Status is set."""
+    for field in ("SubStatus", "Status"):
+        code = data.get(field, "").strip().lower()
+        if code not in ("", "-", "0x0", "0x00000000"):
+            return f"{FAILURE_REASONS.get(code, 'other')} ({code})"
+    return NOT_RECORDED
+
+
+def _tally(counts: Dict[str, int], key: str, limit: int) -> None:
+    if key in counts or len(counts) < limit:
+        counts[key] = counts.get(key, 0) + 1
+
+
+def _origin(source: str) -> str:
+    """Where a failure came from, for counting accounts tried from one place."""
+    return source if source.startswith("ip:") else "no-address"
+
+
 class Logons:
-    """Failed logons and bursts, carried between scans as plain JSON data.
+    """Failed logons, bursts and sprays, carried between scans as JSON data.
 
     A burst starts when one account has BURST_COUNT failures in BURST_SECONDS.
-    It lasts until that account goes BURST_SECONDS without a failure.
+    A spray starts when SPRAY_ACCOUNTS accounts fail from one place in that
+    time. Each lasts until BURST_SECONDS pass without another failure.
     """
 
     def __init__(self, state: Dict[str, Any]) -> None:
-        # Rows are [time, source, user name, account].
+        # Rows are [time, source, user name, account, program, reason].
         self.by_source: Dict[str, Deque[List[Any]]] = {}
         self.by_account: Dict[str, Deque[List[Any]]] = {}
-        self.bursts: Dict[str, Dict[str, Any]] = {
-            account: {**burst, "addresses": list(burst["addresses"])}
-            for account, burst in state.get("bursts", {}).items()}
+        self.by_origin: Dict[str, Deque[List[Any]]] = {}
+        # Last failure per user name, so most failures need no row search.
+        self.latest: Dict[str, Dict[str, int]] = {}
+        self.bursts: Dict[str, Dict[str, Any]] = copy.deepcopy(
+            state.get("bursts", {}))
+        self.sprays: Dict[str, Dict[str, Any]] = copy.deepcopy(
+            state.get("sprays", {}))
         self.updated: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.updated_sprays: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        # State saved by an older version has no programs or reasons.
+        for burst in self.bursts.values():
+            burst.setdefault("programs", {})
+            burst.setdefault("reasons", {})
         for row in state.get("failures", []):
-            self._remember(list(row))
+            self._remember((list(row) + [NOT_RECORDED] * 2)[:6])
 
     def _remember(self, row: List[Any]) -> None:
         self.by_source.setdefault(
             row[1], deque(maxlen=MAX_FAILURES)).append(row)
         self.by_account.setdefault(
             row[3], deque(maxlen=BURST_COUNT)).append(row)
+        origin = _origin(row[1])
+        self.by_origin.setdefault(
+            origin, deque(maxlen=MAX_FAILURES)).append(row)
+        if row[2] not in ("", "-"):
+            self.latest.setdefault(origin, {})[row[2]] = row[0]
 
     def failed(self, row: List[Any], logon_type: str) -> None:
-        when, account = row[0], row[3]
         self._remember(row)
+        self._update_burst(row, logon_type)
+        self._update_spray(row)
+
+    def _update_spray(self, row: List[Any]) -> None:
+        when, origin = row[0], _origin(row[1])
+        spray = self.sprays.get(origin)
+        if spray and abs(when - spray["last"]) <= BURST_SECONDS:
+            added = [row]
+        else:
+            latest = self.latest.get(origin, {})
+            for name in [n for n, seen in latest.items()
+                         if when - seen > BURST_SECONDS]:
+                del latest[name]
+            if len(latest) < SPRAY_ACCOUNTS:
+                return
+            added = [r for r in self.by_origin[origin]
+                     if 0 <= when - r[0] <= BURST_SECONDS]
+            if len({r[2] for r in added} - {"", "-"}) < SPRAY_ACCOUNTS:
+                return
+            spray = {"first": min(r[0] for r in added), "last": when,
+                     "count": 0, "accounts": {}, "programs": {},
+                     "reasons": {}}
+            self.sprays[origin] = spray
+        spray["count"] += len(added)
+        spray["last"] = max(spray["last"], when)
+        for _, _, name, account, program, reason in added:
+            if name not in ("", "-"):
+                _tally(spray["accounts"], account, MAX_SPRAYED)
+            _tally(spray["programs"], program, MAX_PROGRAMS)
+            _tally(spray["reasons"], reason, MAX_PROGRAMS)
+        spray_id = f"spray:{origin}@{_seconds(spray['first'])}"
+        self.updated_sprays[spray_id] = (origin, spray)
+
+    def spraying(self, source: str, when: int) -> bool:
+        """Whether this address is trying, or just tried, many accounts."""
+        spray = self.sprays.get(source)
+        return bool(spray) and (
+            spray["first"] <= when <= spray["last"] + BURST_SECONDS)
+
+    def _update_burst(self, row: List[Any], logon_type: str) -> None:
+        when, account = row[0], row[3]
         burst = self.bursts.get(account)
         if burst and abs(when - burst["last"]) <= BURST_SECONDS:
             added = [row]
@@ -261,12 +358,14 @@ class Logons:
                     or not 0 <= when - added[0][0] <= BURST_SECONDS):
                 return
             burst = {"first": added[0][0], "last": when, "count": 0,
-                     "addresses": []}
+                     "addresses": [], "programs": {}, "reasons": {}}
             self.bursts[account] = burst
         burst["count"] += len(added)
         burst["last"] = max(burst["last"], when)
         burst["logonType"] = logon_type
-        for _, source, _, _ in added:
+        for _, source, _, _, program, reason in added:
+            _tally(burst["programs"], program, MAX_PROGRAMS)
+            _tally(burst["reasons"], reason, MAX_PROGRAMS)
             kind, _, address = source.partition(":")
             if (kind == "ip" and address not in burst["addresses"]
                     and len(burst["addresses"]) < MAX_ADDRESSES):
@@ -294,13 +393,18 @@ class Logons:
                          <= BURST_SECONDS][-MAX_FAILURES:],
             "bursts": {account: burst for account, burst in self.bursts.items()
                        if newest - burst["last"] <= BURST_SECONDS},
+            "sprays": {origin: spray for origin, spray in self.sprays.items()
+                       if newest - spray["last"] <= BURST_SECONDS},
         }
 
 
 def check_logon(event: Dict[str, Any], logons: Logons) -> List[Hit]:
     """Record failures, and flag a sign-in that follows many of them.
 
-    Bursts themselves are reported once each, at the end of the scan.
+    After a spray, any sign-in from that address counts, because the guess that
+    works may be the first one for its account.
+
+    Bursts and sprays are reported once each, at the end of the scan.
     """
     data = event["data"]
     user = _account(data, "Target")
@@ -312,18 +416,23 @@ def check_logon(event: Dict[str, Any], logons: Logons) -> List[Hit]:
     when = int(event["time"].timestamp())
     logon_type = data.get("LogonType", "")
     if event["id"] == 4625:
-        logons.failed([when, source, name, user or "unknown"], logon_type)
+        program = data.get("ProcessName", "").strip()
+        if program in ("", "-"):
+            program = NOT_RECORDED
+        logons.failed([when, source, name, user or "unknown", program,
+                       _failure_reason(data)], logon_type)
         return []
     recent = logons.recent(source, when)
     names = {row[2] for row in recent}
-    if len(recent) < BURST_COUNT or name not in names:
+    sprayed = logons.spraying(source, when)
+    if not sprayed and (len(recent) < BURST_COUNT or name not in names):
         return []
     entities = _users(user)
     if address:
         entities.append({"id": source, "role": "source"})
     return [(LOGON_AFTER_BURST, f"logon:{source}", entities, {
         "failedLogons": len(recent), "windowSeconds": BURST_SECONDS,
-        "accounts": sorted(names)[:20],
+        "accounts": sorted(names)[:20], "passwordSpraying": sprayed,
         "sourceAddress": address, "logonType": logon_type})]
 
 
@@ -425,7 +534,23 @@ def collect(
                          "firstSeen": _seconds(burst["first"]),
                          "lastSeen": _seconds(burst["last"]),
                          "sourceAddresses": list(burst["addresses"]),
+                         "programs": dict(burst["programs"]),
+                         "failureReasons": dict(burst["reasons"]),
                          "logonType": burst["logonType"]}))
+
+    for spray_id, (origin, spray) in logons.updated_sprays.items():
+        address = origin[3:] if origin.startswith("ip:") else ""
+        hits.append((PASSWORD_SPRAY, spray_id, f"{spray_id}:{spray['count']}",
+                     4625, datetime.fromtimestamp(spray["last"], timezone.utc),
+                     [{"id": origin, "role": "source"}] if address else [], {
+                         "sourceAddress": address,
+                         "accountCount": len(spray["accounts"]),
+                         "accounts": sorted(spray["accounts"])[:20],
+                         "failedLogons": spray["count"],
+                         "firstSeen": _seconds(spray["first"]),
+                         "lastSeen": _seconds(spray["last"]),
+                         "programs": dict(spray["programs"]),
+                         "failureReasons": dict(spray["reasons"])}))
 
     completed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     findings = []
