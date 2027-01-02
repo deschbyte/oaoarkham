@@ -9,8 +9,9 @@ import hashlib
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from .protection_status import CollectorError, run_powershell
 
@@ -19,10 +20,11 @@ POWERSHELL = "Microsoft-Windows-PowerShell/Operational"
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
 LOGS = {SECURITY: (1102, 4624, 4625, 4688), POWERSHELL: (4104,), SYSMON: (1,)}
 
-MAX_EVENTS = 1000  # per log and scan; the rest is read by the next scan
+MAX_EVENTS = 1000  # per read; a scan keeps reading until the log is finished
 BURST_COUNT = 10
 BURST_SECONDS = 600
 MAX_FAILURES = 5000
+MAX_ADDRESSES = 20
 
 LOG_CLEARED = "ARK-BEH-010"
 LOGON_BURST = "ARK-BEH-011"
@@ -223,8 +225,83 @@ def check_script(event: Dict[str, Any]) -> List[Hit]:
     return hits
 
 
-def check_logon(event: Dict[str, Any], failures: List[List[Any]]) -> List[Hit]:
-    """Track failed logons in `failures` as [time, source, user] rows."""
+class Logons:
+    """Failed logons and bursts, carried between scans as plain JSON data.
+
+    A burst starts when one account has BURST_COUNT failures in BURST_SECONDS.
+    It lasts until that account goes BURST_SECONDS without a failure.
+    """
+
+    def __init__(self, state: Dict[str, Any]) -> None:
+        # Rows are [time, source, user name, account].
+        self.by_source: Dict[str, Deque[List[Any]]] = {}
+        self.by_account: Dict[str, Deque[List[Any]]] = {}
+        self.bursts: Dict[str, Dict[str, Any]] = {
+            account: {**burst, "addresses": list(burst["addresses"])}
+            for account, burst in state.get("bursts", {}).items()}
+        self.updated: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for row in state.get("failures", []):
+            self._remember(list(row))
+
+    def _remember(self, row: List[Any]) -> None:
+        self.by_source.setdefault(
+            row[1], deque(maxlen=MAX_FAILURES)).append(row)
+        self.by_account.setdefault(
+            row[3], deque(maxlen=BURST_COUNT)).append(row)
+
+    def failed(self, row: List[Any], logon_type: str) -> None:
+        when, account = row[0], row[3]
+        self._remember(row)
+        burst = self.bursts.get(account)
+        if burst and abs(when - burst["last"]) <= BURST_SECONDS:
+            added = [row]
+        else:
+            added = list(self.by_account[account])
+            if (len(added) < BURST_COUNT
+                    or not 0 <= when - added[0][0] <= BURST_SECONDS):
+                return
+            burst = {"first": added[0][0], "last": when, "count": 0,
+                     "addresses": []}
+            self.bursts[account] = burst
+        burst["count"] += len(added)
+        burst["last"] = max(burst["last"], when)
+        burst["logonType"] = logon_type
+        for _, source, _, _ in added:
+            kind, _, address = source.partition(":")
+            if (kind == "ip" and address not in burst["addresses"]
+                    and len(burst["addresses"]) < MAX_ADDRESSES):
+                burst["addresses"].append(address)
+        # The same ID in every scan, so later failures update the same alert.
+        burst_id = f"logon:{account}@{_seconds(burst['first'])}"
+        self.updated[burst_id] = (account, burst)
+
+    def recent(self, source: str, when: int) -> List[List[Any]]:
+        rows = self.by_source.get(source)
+        if not rows:
+            return []
+        while rows and when - rows[0][0] > BURST_SECONDS:
+            rows.popleft()
+        return [row for row in rows if 0 <= when - row[0] <= BURST_SECONDS]
+
+    def state(self) -> Dict[str, Any]:
+        """Only what can still affect a later scan."""
+        rows = sorted((row for group in self.by_source.values()
+                       for row in group), key=lambda row: row[0])
+        newest = max([row[0] for row in rows[-1:]]
+                     + [b["last"] for b in self.bursts.values()], default=0)
+        return {
+            "failures": [row for row in rows if newest - row[0]
+                         <= BURST_SECONDS][-MAX_FAILURES:],
+            "bursts": {account: burst for account, burst in self.bursts.items()
+                       if newest - burst["last"] <= BURST_SECONDS},
+        }
+
+
+def check_logon(event: Dict[str, Any], logons: Logons) -> List[Hit]:
+    """Record failures, and flag a sign-in that follows many of them.
+
+    Bursts themselves are reported once each, at the end of the scan.
+    """
     data = event["data"]
     user = _account(data, "Target")
     name = data.get("TargetUserName", "").strip().lower()
@@ -232,33 +309,32 @@ def check_logon(event: Dict[str, Any], failures: List[List[Any]]) -> List[Hit]:
     if address in ("", "-", "::1", "127.0.0.1"):
         address = ""
     source = f"ip:{address}" if address else f"user:{name or 'unknown'}"
-    when = event["time"].timestamp()
+    when = int(event["time"].timestamp())
+    logon_type = data.get("LogonType", "")
     if event["id"] == 4625:
-        failures.append([when, source, name])
-    recent = [f for f in failures
-              if f[1] == source and 0 <= when - f[0] <= BURST_SECONDS]
-    if len(recent) < BURST_COUNT:
+        logons.failed([when, source, name, user or "unknown"], logon_type)
         return []
-    if event["id"] == 4624 and name not in {f[2] for f in recent}:
+    recent = logons.recent(source, when)
+    names = {row[2] for row in recent}
+    if len(recent) < BURST_COUNT or name not in names:
         return []
     entities = _users(user)
     if address:
         entities.append({"id": source, "role": "source"})
-    rule = LOGON_BURST if event["id"] == 4625 else LOGON_AFTER_BURST
-    return [(rule, f"logon:{source}", entities, {
+    return [(LOGON_AFTER_BURST, f"logon:{source}", entities, {
         "failedLogons": len(recent), "windowSeconds": BURST_SECONDS,
-        "accounts": sorted({f[2] for f in recent})[:20],
-        "sourceAddress": address, "logonType": data.get("LogonType", "")})]
+        "accounts": sorted(names)[:20],
+        "sourceAddress": address, "logonType": logon_type})]
 
 
-def check_event(event: Dict[str, Any], failures: List[List[Any]]) -> List[Hit]:
+def check_event(event: Dict[str, Any], logons: Logons) -> List[Hit]:
     if event["id"] == 1102:
         who = _account(event["data"], "Subject")
         return [(LOG_CLEARED, "log:security",
                  _users(who, event["data"].get("SubjectUserSid", "")),
                  {"clearedBy": who})]
     if event["id"] in (4624, 4625):
-        return check_logon(event, failures)
+        return check_logon(event, logons)
     if event["id"] == 4104:
         return check_script(event)
     return check_process(event)
@@ -290,81 +366,121 @@ def collect(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
     """Return (findings, scan summary, next state).
 
+    Each log is read to the end. moreWaiting names a log only if a read failed
+    partway; its cursor is kept, so the next scan carries on from there.
+
+    reducedCoverage lists rules that ran without one of their logs. Any such
+    rule makes the status "partial", because no findings is not an all-clear.
+
     Save the next state only after the findings are stored. After a crash the
     same events are then read again, and their stable IDs prevent duplicates.
     """
     state = state or {}
     cursors = dict(state.get("cursors", {}))
-    failures = [list(row) for row in state.get("failures", [])]
+    logons = Logons(state)
     scan_id = str(uuid.uuid4())
-    pending = []
+    # (rule, resource ID, source event ID, event ID, time, entities, evidence)
+    hits: List[Tuple[Any, ...]] = []
     logs: Dict[str, str] = {}
     more_waiting: List[str] = []
     unreadable = 0
 
     for log in LOGS:
-        try:
-            events, cursor, more, bad = _read(log, cursors.get(log), run)
-        except CollectorError as exc:
-            logs[log] = str(exc) or "could not read log"
-            continue
         logs[log] = "ok"
-        cursors[log] = cursor
-        unreadable += bad
-        if more:
-            more_waiting.append(log)
-        pending.extend((log, event) for event in events)
+        more = True
+        started = False
+        while more:
+            before = cursors.get(log)
+            try:
+                events, cursor, more, bad = _read(log, before, run)
+                if more and cursor == before:
+                    started = True
+                    raise CollectorError("event log read made no progress")
+            except CollectorError as exc:
+                logs[log] = str(exc) or "could not read log"
+                if started:
+                    more_waiting.append(log)
+                break
+            started = True
+            cursors[log] = cursor
+            unreadable += bad
+            for event in events:
+                event_id = (f"{log}:{event['record']}:"
+                            f"{_timestamp(event['time'])}")
+                for rule, resource, entities, evidence in check_event(
+                        event, logons):
+                    hits.append((rule, resource, event_id, event["id"],
+                                 event["time"], entities, evidence))
+
+    for burst_id, (account, burst) in logons.updated.items():
+        entities = _users(account) + [{"id": f"ip:{address}", "role": "source"}
+                                      for address in burst["addresses"]]
+        # The alert layer skips source event IDs it has seen, so this one
+        # includes the count to let a growing burst through as an update.
+        hits.append((LOGON_BURST, burst_id, f"{burst_id}:{burst['count']}",
+                     4625, datetime.fromtimestamp(burst["last"], timezone.utc),
+                     entities, {
+                         "account": account,
+                         "failedLogons": burst["count"],
+                         "firstSeen": _seconds(burst["first"]),
+                         "lastSeen": _seconds(burst["last"]),
+                         "sourceAddresses": list(burst["addresses"]),
+                         "logonType": burst["logonType"]}))
 
     completed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     findings = []
-    for log, event in pending:
-        for rule, resource, entities, evidence in check_event(event, failures):
-            confidence, technique, _ = RULES[rule]
-            event_time = _timestamp(event["time"])
-            findings.append({
-                "scanId": scan_id,
-                "deviceId": device_id,
-                "source": "windows-event-log",
-                "sourceEventId": f"{log}:{event['record']}:{event_time}",
-                # The clock may have been set back since the event.
-                "observedAt": _timestamp(min(event["time"], completed_at)),
-                "surface": "endpoint",
-                "category": "behavior",
-                "detectionMethod": "behavioral",
-                "ruleId": rule,
-                "resourceId": resource,
-                "entities": entities,
-                "confidence": confidence,
-                "evidence": {**evidence, "eventId": event["id"],
-                             "eventTime": event_time,
-                             "attackTechnique": technique},
-            })
+    for rule, resource, source_id, event_id, when, entities, evidence in sorted(
+            hits, key=lambda hit: hit[4]):
+        confidence, technique, _ = RULES[rule]
+        findings.append({
+            "scanId": scan_id,
+            "deviceId": device_id,
+            "source": "windows-event-log",
+            "sourceEventId": source_id,
+            # The clock may have been set back since the event.
+            "observedAt": _timestamp(min(when, completed_at)),
+            "surface": "endpoint",
+            "category": "behavior",
+            "detectionMethod": "behavioral",
+            "ruleId": rule,
+            "resourceId": resource,
+            "entities": entities,
+            "confidence": confidence,
+            "evidence": {**evidence, "eventId": event_id,
+                         "eventTime": _timestamp(when),
+                         "attackTechnique": technique},
+        })
 
-    completed, errors = [], {}
+    completed, errors, reduced = [], {}, {}
     for rule, (_, _, sources) in RULES.items():
-        if any(logs[log] == "ok" for log in sources):
-            completed.append(rule)
-        else:
-            errors[rule] = "; ".join(f"{log}: {logs[log]}" for log in sources)
+        missing = [log for log in sources if logs[log] != "ok"]
+        reason = "; ".join(f"{log}: {logs[log]}" for log in missing)
+        if len(missing) == len(sources):
+            errors[rule] = reason
+            continue
+        completed.append(rule)
+        if missing:
+            reduced[rule] = f"Reduced coverage, ran without {reason}"
 
-    if failures:
-        newest = max(row[0] for row in failures)
-        failures = [row for row in failures
-                    if newest - row[0] <= BURST_SECONDS][-MAX_FAILURES:]
     summary = {
         "scanId": scan_id,
         "deviceId": device_id,
         "completedAt": _timestamp(completed_at),
-        "status": ("success" if not errors else
-                   "partial" if completed else "failed"),
+        "status": ("failed" if not completed else
+                   "partial" if errors or reduced else "success"),
         "completedRuleIds": completed,
         "errors": errors,
+        "reducedCoverage": reduced,
         "logs": logs,
         "moreWaiting": more_waiting,
         "unreadableEvents": unreadable,
     }
-    return findings, summary, {"cursors": cursors, "failures": failures}
+    return findings, summary, {"cursors": cursors, **logons.state()}
 
 
 def _timestamp(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seconds(value: int) -> str:
+    return _timestamp(datetime.fromtimestamp(value, timezone.utc))

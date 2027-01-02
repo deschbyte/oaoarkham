@@ -1,8 +1,10 @@
 import json
 import os
+import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -39,15 +41,28 @@ def logon(event_id, record, seconds_ago, user="eve", ip="203.0.113.5"):
                  TargetDomainName="PC", IpAddress=ip, LogonType="3")
 
 
-def scan(security=(), powershell=(), sysmon=(), state=STATE):
+def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None):
+    """Scan fake logs in pages. A row's position stands in for its record ID.
+
+    `fail_on` makes that read of the Security log fail, counting from 1.
+    """
     rows = {ev.SECURITY: security, ev.POWERSHELL: powershell, ev.SYSMON: sysmon}
+    reads = []
 
     def run(command):
         log = next(name for name in rows if f"'{name}'" in command)
         value = rows[log]
+        reads.append(log)
         if isinstance(value, Exception):
             raise value
-        return {"Newest": 100, "Last": len(value), "Events": list(value)}
+        if log == ev.SECURITY and reads.count(log) == fail_on:
+            raise ev.CollectorError("interrupted")
+        after = int(re.search(r"\$after=\[long\](\d+)", command).group(1))
+        if after > len(value):
+            after = 0
+        page = list(value[after:after + ev.MAX_EVENTS])
+        return {"Newest": len(value), "Events": page,
+                "Last": after + len(page) if page else 0}
     return ev.collect("device-001", state, run=run, now=NOW)
 
 
@@ -143,6 +158,62 @@ class LogonTests(unittest.TestCase):
                       state=state)
         self.assertEqual(rules(first) + rules(second), [ev.LOGON_BURST])
 
+    def test_47_failures_are_one_finding(self):
+        findings = scan(self.failures(47))[0]
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding["resourceId"],
+                         "logon:pc\\eve@2027-01-01T14:55:00Z")
+        evidence = finding["evidence"]
+        self.assertEqual(evidence["failedLogons"], 47)
+        self.assertEqual(evidence["firstSeen"], "2027-01-01T14:55:00Z")
+        self.assertEqual(evidence["lastSeen"], "2027-01-01T14:55:46Z")
+
+    def test_two_separate_bursts_are_two_findings(self):
+        rows = ([logon(4625, i, 5000 - i) for i in range(12)]
+                + [logon(4625, 20 + i, 1000 - i) for i in range(15)])
+        findings = scan(rows)[0]
+        self.assertEqual([f["evidence"]["failedLogons"] for f in findings],
+                         [12, 15])
+        self.assertEqual(len({f["resourceId"] for f in findings}), 2)
+
+    def test_each_account_gets_its_own_finding(self):
+        rows = self.failures(10) + self.failures(11, start=20, user="bob")
+        findings = scan(rows)[0]
+        self.assertEqual({f["evidence"]["account"]: f["evidence"]["failedLogons"]
+                          for f in findings}, {"pc\\eve": 10, "pc\\bob": 11})
+
+    def test_burst_split_across_runs_updates_one_alert(self):
+        rows = self.failures(47)
+        whole = scan(rows)[0][0]
+        for split in (4, 10, 20):
+            with self.subTest(split=split):
+                engine = AlertEngine()
+                first, summary, state = scan(rows[:split])
+                engine.process_scan(first, summary)
+                state = json.loads(json.dumps(state))
+                second, summary, _ = scan(rows, state=state)
+                engine.process_scan(second, summary)
+                self.assertEqual(len(first), 1 if split >= 10 else 0)
+                self.assertEqual(len(second), 1)
+                self.assertEqual(second[0]["resourceId"], whole["resourceId"])
+                self.assertEqual(second[0]["evidence"], whole["evidence"])
+                self.assertEqual(len(engine.alerts), 1)
+                alert = next(iter(engine.alerts.values()))
+                self.assertEqual(alert["evidence"], whole["evidence"])
+
+    def test_finished_burst_is_not_reported_again(self):
+        rows = self.failures(12)
+        state = scan(rows)[2]
+        self.assertEqual(scan(rows, state=state)[0], [])
+
+    def test_collect_does_not_change_the_state_it_was_given(self):
+        rows = self.failures(20)
+        state = scan(rows[:12])[2]
+        before = json.dumps(state)
+        scan(rows, state=state)
+        self.assertEqual(json.dumps(state), before)
+
     def test_slow_failures_are_quiet(self):
         rows = [logon(4625, i, 20000 - i * 120) for i in range(1, 15)]
         self.assertEqual(rules(scan(rows)), [])
@@ -159,11 +230,36 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(set(state["cursors"].values()), {7})
         self.assertFalse(any("EventRecordID" in c for c in commands))
 
-    def test_full_batch_continues_from_last_event(self):
-        rows = [logon(4624, i, 60) for i in range(ev.MAX_EVENTS)]
-        _, summary, state = scan(rows)
-        self.assertEqual(state["cursors"][ev.SECURITY], ev.MAX_EVENTS)
-        self.assertEqual(summary["moreWaiting"], [ev.SECURITY])
+    def test_reads_every_page(self):
+        for count in (47, 50):
+            rows = [logon(4625, i, 300 - i) for i in range(count)]
+            with self.subTest(count=count), \
+                    mock.patch.object(ev, "MAX_EVENTS", 10):
+                findings, summary, state = scan(rows)
+                self.assertEqual(summary["moreWaiting"], [])
+                self.assertEqual(state["cursors"][ev.SECURITY], count)
+                self.assertEqual(
+                    [f["evidence"]["failedLogons"] for f in findings], [count])
+
+    def test_interrupted_read_resumes_where_it_stopped(self):
+        rows = [logon(4625, i, 300 - i) for i in range(47)]
+        with mock.patch.object(ev, "MAX_EVENTS", 10):
+            _, summary, state = scan(rows, fail_on=3)
+            self.assertEqual(summary["moreWaiting"], [ev.SECURITY])
+            self.assertEqual(summary["status"], "partial")
+            self.assertIn(ev.LOGON_BURST, summary["errors"])
+            self.assertEqual(state["cursors"][ev.SECURITY], 20)
+            findings, summary, _ = scan(rows, state=state)
+        self.assertEqual(summary["moreWaiting"], [])
+        self.assertEqual(findings[0]["evidence"]["failedLogons"], 47)
+
+    def test_stuck_read_stops(self):
+        def run(command):
+            return {"Newest": 9, "Last": 0, "Events": [event(1102)]}
+        with mock.patch.object(ev, "MAX_EVENTS", 1):
+            _, summary, _ = ev.collect("device-001", STATE, run=run, now=NOW)
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["moreWaiting"], list(ev.LOGS))
 
     def test_unreadable_log_keeps_its_cursor(self):
         denied = ev.CollectorError("denied")
@@ -173,9 +269,21 @@ class ScanTests(unittest.TestCase):
         self.assertIn(ev.LOG_CLEARED, summary["errors"])
         self.assertIn(ev.DEFENDER_OFF, summary["completedRuleIds"])
 
-    def test_missing_sysmon_is_not_an_error(self):
+    def test_missing_sysmon_is_reported_as_reduced_coverage(self):
         summary = scan(sysmon=ev.CollectorError("not found"))[1]
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["errors"], {})
+        self.assertEqual(set(summary["reducedCoverage"]), {
+            ev.ENCODED, ev.OFFICE_CHILD, ev.DOWNLOAD, ev.BACKUP_DELETE,
+            ev.DEFENDER_OFF})
+        for rule, reason in summary["reducedCoverage"].items():
+            self.assertIn(rule, summary["completedRuleIds"])
+            self.assertIn("Sysmon", reason)
+
+    def test_all_logs_readable_is_success(self):
+        summary = scan()[1]
         self.assertEqual(summary["status"], "success")
+        self.assertEqual(summary["reducedCoverage"], {})
 
     def test_bad_event_is_counted_not_fatal(self):
         findings, summary, _ = scan(["<Event", event(1102)])
