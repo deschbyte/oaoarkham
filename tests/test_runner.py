@@ -248,6 +248,15 @@ class CommandTests(RunnerCase):
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\r", text)
 
+    def test_changes_that_can_be_accepted_are_shown_in_full(self):
+        self.scan()
+        command = "a.exe " + "x" * 5000 + "\x1b --hidden-at-the-end"
+        self.machine.add_startup("long", command)
+        alert, = self.scan()["alerts"]
+        text = runner.describe(alert)
+        self.assertIn("x" * 5000 + "\\x1b --hidden-at-the-end", text)
+        self.assertNotIn("...", text)
+
     def test_every_rule_has_a_title(self):
         rules = set(ev.RULES) | {r[0] for r in p.RULES.values()}
         self.assertEqual(set(runner.TITLES), rules | set(runner.STATE_RULES))

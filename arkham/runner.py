@@ -275,31 +275,39 @@ def change_alert(folder: Path, action: str, prefix: str,
         return f"Resolved {aid[:8]}.{note}"
 
 
-def _clean(value: Any, limit: int = 300) -> str:
+def _clean(value: Any, limit: Optional[int] = 300) -> str:
     """One safe line. Names and commands come from the machine being checked,
-    so control characters could otherwise rewrite what the terminal shows."""
+    so control characters could otherwise rewrite what the terminal shows.
+    They are printed as escape codes, so nothing is hidden."""
     if isinstance(value, dict):
         value = ", ".join(f"{k}: {v}" for k, v in value.items())
     elif isinstance(value, list):
         value = ", ".join(str(item) for item in value)
-    text = "".join(c if c.isprintable() else " " for c in str(value))
-    return text if len(text) <= limit else text[:limit] + "..."
+    text = "".join(c if c.isprintable() else
+                   c.encode("unicode_escape").decode("ascii")
+                   for c in str(value))
+    if limit is None or len(text) <= limit:
+        return text
+    return text[:limit] + "..."
 
 
 def describe(alert: Dict[str, Any]) -> str:
     rule = alert["ruleId"]
+    # A change that can be accepted must be shown in full, never cut off.
+    acceptable = alert["source"] == "arkham-persistence"
+    limit = None if acceptable else 300
     lines = [
         f"[{alert['severity'].upper()}] {TITLES.get(rule, rule)}",
         f"  ID: {alert['alertId'][:8]}  Rule: {rule}  Status: {alert['status']}",
-        f"  Item: {_clean(alert['resourceId'])}",
+        f"  Item: {_clean(alert['resourceId'], limit)}",
         f"  Seen: {alert['firstSeen']} to {alert['lastSeen']}",
     ]
     if alert.get("incidentId"):
         lines.append(f"  Linked incident: {alert['incidentId'][:8]}")
     for name, value in alert["evidence"].items():
         if name not in HIDDEN_EVIDENCE and value not in (None, "", [], {}):
-            lines.append(f"  {_clean(name)}: {_clean(value)}")
-    if alert["source"] == "arkham-persistence":
+            lines.append(f"  {_clean(name)}: {_clean(value, limit)}")
+    if acceptable:
         lines.append(f"  If this is expected: accept {alert['alertId'][:8]} "
                      f"{review_code(alert)}")
     return "\n".join(lines)
