@@ -8,8 +8,11 @@
                                         as normal and resolve its alert
     python -m arkham resolve ID         close an alert
 
+    python -m arkham import FILE        load a downloaded threat list
+
 To match known-bad files, addresses and domains, put a list you trust in
-indicators.txt in the data folder. See ioc.py for the format.
+indicators.txt in the data folder. See ioc.py for the format, and feeds.py for
+the lists that import can read.
 
 Arkham only reads from Windows. It writes to its own data folder, which holds
 evidence such as account names and command lines in plain text.
@@ -32,7 +35,7 @@ from . import baseline
 from .alert_store import StoredAlertEngine
 from .collectors import event_log, indicators, persistence, protection_status
 from .collectors.protection_status import run_powershell
-from .ioc import IndicatorIndex
+from .feeds import import_list, load_lists
 
 try:
     import msvcrt
@@ -193,17 +196,8 @@ def scan(
         coverage: Dict[str, Dict[str, List[str]]] = {}
 
         # A missing or broken list must not stop the other checks.
-        index = None
-        path = folder / "indicators.txt"
-        coverage["indicators"] = {}
-        try:
-            index = IndicatorIndex.load(path)
-        except FileNotFoundError:
-            coverage["indicators"][
-                f"Known-bad matching is off, there is no list at {path}"] = []
-        except (OSError, ValueError) as exc:
-            coverage["indicators"][
-                f"Known-bad matching is off, cannot use {path}: {exc}"] = []
+        index, warnings = load_lists(folder)
+        coverage["indicators"] = {warning: [] for warning in warnings}
 
         if "protection" in parts:
             findings, summary = protection_status.collect(
@@ -403,6 +397,8 @@ def main(argv: Optional[Sequence[str]] = None,
         command.add_argument(
             "--history", action="store_true",
             help="on the first run, read existing event logs too")
+    command = commands.add_parser("import", help="load a downloaded threat list")
+    command.add_argument("file", type=Path, help="the downloaded list")
     commands.add_parser("alerts", help="list unresolved alerts")
     for name, text in (("ack", "acknowledge an alert"),
                        ("accept", "mark a change as normal"),
@@ -425,6 +421,10 @@ def main(argv: Optional[Sequence[str]] = None,
                 _print_coverage(reasons)
             print(f"{len(result['alerts'])} new or reopened alerts, "
                   f"{result['open']} open in total.")
+        elif args.command == "import":
+            with locked(args.data_dir):
+                count, skipped = import_list(args.data_dir, args.file)
+            print(f"Imported {count} known-bad entries, skipped {skipped}.")
         elif args.command == "watch":
             watch(args.data_dir, device_id, args.history, run)
         elif args.command == "alerts":
