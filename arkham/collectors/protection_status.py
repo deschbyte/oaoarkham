@@ -47,20 +47,46 @@ def _short_error(stderr: str) -> str:
     return (inner.group(1) if inner else text)[:300] or "PowerShell failed"
 
 
+# Settings a user can change could make an administrator's PowerShell load code
+# from that user's folders, so only these are passed on.
+SAFE_ENVIRONMENT = (
+    "ALLUSERSPROFILE", "APPDATA", "COMPUTERNAME", "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROGRAMDATA",
+    "PROGRAMFILES", "SYSTEMDRIVE", "TEMP", "TMP", "USERDOMAIN", "USERNAME",
+    "USERPROFILE")
+
+
+def _system_folder() -> str:
+    """Ask Windows, because the SystemRoot setting can be changed."""
+    if os.name == "nt":
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetSystemDirectoryW(buffer, 260):
+            return buffer.value
+    return r"C:\Windows\System32"
+
+
+def _environment(system: str) -> Dict[str, str]:
+    windows = os.path.dirname(system)
+    kept = {name: os.environ[name] for name in SAFE_ENVIRONMENT
+            if name in os.environ}
+    return {**kept, "SystemRoot": windows, "windir": windows, "PATH": system}
+
+
 def run_powershell(command: str) -> Any:
     """Run a fixed command and return its parsed JSON output."""
     # Full path, so a planted powershell.exe earlier in PATH is not used.
+    system = _system_folder()
     exe = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"),
-        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
-    )
+        system, "WindowsPowerShell", "v1.0", "powershell.exe")
     try:
         result = subprocess.run(
             [exe, "-NoProfile", "-NonInteractive", "-Command",
-             "$ErrorActionPreference='Stop'; [Console]::OutputEncoding="
+             "$ErrorActionPreference='Stop'; "
+             "$env:PSModulePath=\"$PSHOME\\Modules\"; [Console]::OutputEncoding="
              "New-Object Text.UTF8Encoding $false; " + command],
             capture_output=True, encoding="utf-8-sig", errors="replace",
-            timeout=TIMEOUT_SECONDS,
+            timeout=TIMEOUT_SECONDS, env=_environment(system),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:

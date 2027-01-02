@@ -53,6 +53,7 @@ PARTS = ("protection", "persistence", "files") + QUICK_PARTS
 EVENT_SECONDS = 60
 FULL_SECONDS = 900
 LOCK_WAIT_SECONDS = 60
+MAX_LOG_BYTES = 1_000_000
 
 TITLES = {
     "ARK-HLT-001": "Defender real-time protection is off",
@@ -392,6 +393,15 @@ def watch(folder: Path, device_id: str, history: bool,
         sleep(EVENT_SECONDS)
 
 
+def open_log(folder: Path) -> Any:
+    """Where watch writes when it runs without a window."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / "watch.log"
+    if path.exists() and path.stat().st_size > MAX_LOG_BYTES:
+        os.replace(path, folder / "watch.old.log")
+    return open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+
+
 def main(argv: Optional[Sequence[str]] = None,
          run: Callable[[str], Any] = run_powershell) -> int:
     parser = argparse.ArgumentParser(
@@ -441,6 +451,9 @@ def main(argv: Optional[Sequence[str]] = None,
             print("Sent a test pop-up. If you did not see one, check Windows "
                   "notification settings and Do not disturb.")
         elif args.command == "watch":
+            if sys.stdout is None:  # started by pythonw, so there is no window
+                sys.stdout = sys.stderr = open_log(args.data_dir)
+                print(f"Started {datetime.now():%Y-%m-%d %H:%M:%S}")
             watch(args.data_dir, device_id, args.history, run)
         elif args.command == "alerts":
             with locked(args.data_dir):
@@ -456,5 +469,11 @@ def main(argv: Optional[Sequence[str]] = None,
         print("Stopped.")
     except (ArkhamError, baseline.BaselineError, OSError, ValueError) as exc:
         print(f"Arkham stopped: {_clean(exc)}", file=sys.stderr)
+        if args.command == "watch":
+            try:
+                show("Arkham stopped checking this PC",
+                     "Run a scan to see the problem.", run)
+            except CollectorError:
+                pass  # the message above is already printed or logged
         return 1
     return 0
