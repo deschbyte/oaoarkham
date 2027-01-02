@@ -1,0 +1,245 @@
+import contextlib
+import io
+import os
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from arkham import baseline, runner  # noqa: E402
+from arkham.collectors import event_log as ev  # noqa: E402
+from arkham.collectors import persistence as p  # noqa: E402
+from arkham.collectors import protection_status as ps  # noqa: E402
+
+NOW = datetime(2027, 1, 1, 15, 0, tzinfo=timezone.utc)
+LOG_CLEARED = (
+    '<Event><System><EventID>1102</EventID>'
+    '<TimeCreated SystemTime="2027-01-01T14:00:00.0Z"/>'
+    '<EventRecordID>1</EventRecordID></System></Event>')
+
+
+class Machine:
+    """Stands in for PowerShell."""
+
+    def __init__(self):
+        self.firewall = "True"
+        self.startup = []
+        self.security = []
+        self.denied = set()
+        self.commands = []
+
+    def add_startup(self, name, command="x.exe"):
+        self.startup.append(
+            {"Location": "HKCU:\\Run", "Name": name, "Command": command})
+
+    def __call__(self, command):
+        self.commands.append(command)
+        fixed = {
+            ps.DEFENDER_COMMAND: {
+                "AMRunningMode": "Normal", "RealTimeProtectionEnabled": True,
+                "AntivirusSignatureAge": 0},
+            ps.FIREWALL_COMMAND: [{"Name": "Public", "Enabled": self.firewall}],
+            p.CONTEXT_COMMAND: {"Sid": "S-1-5-21-1", "Elevated": True},
+            p.SERVICE_COMMAND: [
+                {"Name": "a", "PathName": "a.exe", "StartName": "LocalSystem"}],
+            p.TASK_COMMAND: [{"Path": "\\a", "User": "SYSTEM",
+                              "RunLevel": "Highest", "Actions": "a.exe"}],
+            p.STARTUP_COMMAND: list(self.startup),
+            p.ADMIN_COMMAND: [{"Sid": "S-1-5-21-1-500", "Name": "admin"}],
+        }
+        if command in fixed:
+            return fixed[command]
+        log = next(name for name in ev.LOGS if f"'{name}'" in command)
+        if log in self.denied:
+            raise ps.CollectorError("denied")
+        rows = self.security if log == ev.SECURITY else []
+        after = re.search(r"\$after=\[long\](\d+)", command)
+        page = rows[int(after.group(1)):] if after else []
+        return {"Newest": len(rows), "Last": len(rows) if page else 0,
+                "Events": page}
+
+
+class RunnerCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name) / "data"
+        self.machine = Machine()
+        self.minute = 0
+
+    def scan(self, **kwargs):
+        self.minute += 1
+        return runner.scan(self.folder, "pc", run=self.machine,
+                           now=NOW + timedelta(minutes=self.minute), **kwargs)
+
+    def alerts(self):
+        return runner.open_engine(self.folder).alerts
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runner.main(["--data-dir", str(self.folder), *args],
+                               run=self.machine)
+        return code, out.getvalue(), err.getvalue()
+
+
+class ScanTests(RunnerCase):
+    def test_first_scan_learns_and_saves_state(self):
+        self.machine.add_startup("existing")
+        result = self.scan()
+        self.assertEqual(result["alerts"], [])
+        self.assertEqual(len(result["learned"]), 4)
+        self.assertEqual({f.name for f in self.folder.iterdir()}, {
+            "alerts.json", "baseline.json", "events.json", "arkham.lock"})
+        self.assertEqual(self.scan()["learned"], [])
+
+    def test_change_alerts_once_until_accepted(self):
+        self.scan()
+        self.machine.add_startup("new")
+        alert, = self.scan()["alerts"]
+        self.assertEqual(self.scan()["alerts"], [])
+        runner.change_alert(self.folder, "accept", alert["alertId"][:8])
+        self.assertEqual(self.alerts()[alert["alertId"]]["status"], "resolved")
+        self.assertEqual(self.scan()["alerts"], [])
+        self.machine.startup[0]["Command"] = "evil.exe"
+        self.assertEqual(len(self.scan()["alerts"]), 1)
+
+    def test_accept_uses_what_the_alert_showed(self):
+        self.scan()
+        self.machine.add_startup("new")
+        alert, = self.scan()["alerts"]
+        self.machine.startup[0]["Command"] = "swapped.exe"
+        runner.change_alert(self.folder, "accept", alert["alertId"])
+        self.assertEqual(len(self.scan()["alerts"]), 1)
+
+    def test_protection_alert_resolves_itself(self):
+        self.machine.firewall = "False"
+        alert, = self.scan()["alerts"]
+        self.machine.firewall = "True"
+        self.scan()
+        self.assertEqual(self.alerts()[alert["alertId"]]["status"], "resolved")
+
+    def test_acknowledgement_survives(self):
+        self.machine.firewall = "False"
+        alert, = self.scan()["alerts"]
+        runner.change_alert(self.folder, "ack", alert["alertId"][:8])
+        self.assertEqual(self.scan()["alerts"], [])
+        self.assertEqual(self.alerts()[alert["alertId"]]["status"],
+                         "acknowledged")
+
+    def test_history_is_only_read_when_asked(self):
+        self.machine.security = [LOG_CLEARED]
+        self.assertEqual(self.scan()["alerts"], [])
+        # A saved position wins, so history cannot be replayed by accident.
+        self.assertEqual(self.scan(history=True)["alerts"], [])
+        self.folder = self.folder.parent / "other"
+        alert, = self.scan(history=True)["alerts"]
+        self.assertEqual(alert["ruleId"], ev.LOG_CLEARED)
+
+    def test_events_are_read_again_if_alerts_were_not_saved(self):
+        self.scan()
+        self.machine.security = [LOG_CLEARED]
+        with mock.patch.object(runner.StoredAlertEngine, "save",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.scan(parts=("events",))
+        self.assertEqual(len(self.scan(parts=("events",))["alerts"]), 1)
+
+    def test_damaged_state_stops_the_scan_and_is_kept(self):
+        self.scan()
+        for name in ("alerts.json", "baseline.json", "events.json"):
+            with self.subTest(name=name):
+                path = self.folder / name
+                good = path.read_text(encoding="utf-8")
+                path.write_text("{}", encoding="utf-8")
+                with self.assertRaises(
+                        (runner.ArkhamError, baseline.BaselineError)):
+                    self.scan()
+                self.assertEqual(path.read_text(encoding="utf-8"), "{}")
+                path.write_text(good, encoding="utf-8")
+
+    def test_only_one_command_at_a_time(self):
+        with mock.patch.object(runner, "LOCK_WAIT_SECONDS", 0):
+            with runner.locked(self.folder):
+                with self.assertRaises(runner.Busy):
+                    self.scan()
+            self.scan()
+
+    def test_missing_checks_are_reported(self):
+        self.machine.denied = {ev.SECURITY, ev.SYSMON}
+        coverage = self.scan()["coverage"]
+        self.assertEqual(coverage["protection"], {})
+        rules = {r for group in coverage["events"].values() for r in group}
+        self.assertIn(ev.LOGON_BURST, rules)
+        self.assertTrue(any("administrator" in r for r in coverage["events"]))
+
+
+class CommandTests(RunnerCase):
+    def test_scan_list_and_resolve(self):
+        self.machine.firewall = "False"
+        code, out, _ = self.main("scan")
+        self.assertEqual(code, 0)
+        self.assertIn("A Windows Firewall profile is off", out)
+        self.assertIn("1 new or reopened alerts, 1 open in total.", out)
+        aid, = self.alerts()
+        self.assertIn(aid[:8], self.main("alerts")[1])
+        self.assertEqual(self.main("resolve", aid[:8])[0], 0)
+        self.assertIn("0 unresolved alerts.", self.main("alerts")[1])
+
+    def test_mistakes_give_a_message(self):
+        self.machine.firewall = "False"
+        self.main("scan")
+        aid, = self.alerts()
+        for args in (("ack", "zzzz"), ("ack", ""), ("accept", aid)):
+            with self.subTest(args=args):
+                code, _, err = self.main(*args)
+                self.assertEqual(code, 1)
+                self.assertIn("Arkham stopped", err)
+
+    def test_control_characters_are_not_printed(self):
+        self.scan()
+        self.machine.add_startup("bad\x1b[2J\rname", "evil\x1b[1A.exe")
+        alert, = self.scan()["alerts"]
+        text = runner.describe(alert)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+
+    def test_every_rule_has_a_title(self):
+        rules = set(ev.RULES) | {r[0] for r in p.RULES.values()}
+        self.assertEqual(set(runner.TITLES), rules | set(runner.STATE_RULES))
+
+    def test_watch_runs_full_then_events_only(self):
+        counts = []
+
+        def sleep(_):
+            counts.append(len(self.machine.commands))
+            if len(counts) == 2:
+                raise KeyboardInterrupt
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.watch(self.folder, "pc", False, self.machine, sleep)
+        self.assertEqual(counts[1] - counts[0], len(ev.LOGS))
+        self.assertGreater(counts[0], len(ev.LOGS))
+
+    def test_watch_survives_a_failed_check(self):
+        calls = []
+
+        def sleep(_):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        out = io.StringIO()
+        with mock.patch.object(runner, "scan", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(out):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.watch(self.folder, "pc", False, self.machine, sleep)
+        self.assertEqual(out.getvalue().count("will be retried"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
