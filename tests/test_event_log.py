@@ -36,9 +36,9 @@ def process(command="", image=PS_EXE, parent="C:\\explorer.exe", **kwargs):
                  **kwargs)
 
 
-def logon(event_id, record, seconds_ago, user="eve", ip="203.0.113.5"):
+def logon(event_id, record, seconds_ago, user="eve", ip="203.0.113.5", **data):
     return event(event_id, record, seconds_ago, TargetUserName=user,
-                 TargetDomainName="PC", IpAddress=ip, LogonType="3")
+                 TargetDomainName="PC", IpAddress=ip, LogonType="3", **data)
 
 
 def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None):
@@ -217,6 +217,107 @@ class LogonTests(unittest.TestCase):
     def test_slow_failures_are_quiet(self):
         rows = [logon(4625, i, 20000 - i * 120) for i in range(1, 15)]
         self.assertEqual(rules(scan(rows)), [])
+
+
+class BurstDetailTests(unittest.TestCase):
+    CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+
+    def rows(self):
+        return [logon(4625, i, 300 - i, ip="-", ProcessName=self.CHROME,
+                      Status="0xC000006D",
+                      SubStatus="0xC000006A" if i < 8 else "0x0")
+                for i in range(12)]
+
+    def test_programs_and_reasons_are_counted(self):
+        evidence = scan(self.rows())[0][0]["evidence"]
+        self.assertEqual(evidence["programs"], {self.CHROME: 12})
+        self.assertEqual(evidence["failureReasons"], {
+            "wrong password (0xc000006a)": 8,
+            "user name or password rejected (0xc000006d)": 4})
+
+    def test_missing_details_say_so(self):
+        rows = [logon(4625, i, 300 - i, ProcessName="-") for i in range(10)]
+        evidence = scan(rows)[0][0]["evidence"]
+        self.assertEqual(evidence["programs"], {ev.NOT_RECORDED: 10})
+        self.assertEqual(evidence["failureReasons"], {ev.NOT_RECORDED: 10})
+
+    def test_state_from_the_previous_version_still_loads(self):
+        rows = self.rows()
+        state = json.loads(json.dumps(scan(rows[:10])[2]))
+        del state["sprays"]
+        state["failures"] = [row[:4] for row in state["failures"]]
+        for burst in state["bursts"].values():
+            del burst["programs"], burst["reasons"]
+        evidence = scan(rows, state=state)[0][0]["evidence"]
+        self.assertEqual(evidence["failedLogons"], 12)
+        self.assertEqual(evidence["programs"], {self.CHROME: 2})
+
+
+class SprayTests(unittest.TestCase):
+    def rows(self, accounts, ago=300, **kwargs):
+        return [logon(4625, i, ago - i, user=f"user{i}", **kwargs)
+                for i in range(accounts)]
+
+    def test_threshold(self):
+        self.assertEqual(rules(scan(self.rows(4))), [])
+        self.assertEqual(rules(scan(self.rows(5))), [ev.PASSWORD_SPRAY])
+
+    def test_evidence(self):
+        finding = scan(self.rows(30))[0][0]
+        evidence = finding["evidence"]
+        self.assertEqual(finding["resourceId"],
+                         "spray:ip:203.0.113.5@2027-01-01T14:55:00Z")
+        self.assertEqual(evidence["accountCount"], 30)
+        self.assertEqual(len(evidence["accounts"]), 20)
+        self.assertEqual(evidence["failedLogons"], 30)
+
+    def test_one_account_is_not_a_spray(self):
+        rows = [logon(4625, i, 300 - i) for i in range(40)]
+        self.assertEqual(rules(scan(rows)), [ev.LOGON_BURST])
+
+    def test_different_addresses_or_slow_tries_are_quiet(self):
+        spread = [logon(4625, i, 300 - i, user=f"user{i}", ip=f"203.0.113.{i}")
+                  for i in range(1, 9)]
+        slow = [logon(4625, i, 9000 - i * 200, user=f"user{i}")
+                for i in range(8)]
+        self.assertEqual(rules(scan(spread)), [])
+        self.assertEqual(rules(scan(slow)), [])
+
+    def test_tries_without_an_address(self):
+        finding = scan(self.rows(6, ip="-"))[0][0]
+        self.assertEqual(finding["ruleId"], ev.PASSWORD_SPRAY)
+        self.assertEqual(finding["evidence"]["sourceAddress"], "")
+        self.assertEqual(finding["entities"], [])
+
+    def test_two_separate_sprays(self):
+        findings = scan(self.rows(6, ago=5000) + self.rows(7))[0]
+        self.assertEqual([f["evidence"]["accountCount"] for f in findings],
+                         [6, 7])
+
+    def test_split_across_runs_updates_one_alert(self):
+        rows = self.rows(12)
+        whole = scan(rows)[0][0]
+        for split in (3, 5, 8):
+            with self.subTest(split=split):
+                engine = AlertEngine()
+                first, summary, state = scan(rows[:split])
+                engine.process_scan(first, summary)
+                state = json.loads(json.dumps(state))
+                second, summary, _ = scan(rows, state=state)
+                engine.process_scan(second, summary)
+                self.assertEqual(second[0]["evidence"], whole["evidence"])
+                self.assertEqual(len(engine.alerts), 1)
+
+    def test_sign_in_from_a_spraying_address(self):
+        rows = self.rows(6) + [logon(4624, 20, 100, user="newuser")]
+        findings = scan(rows)[0]
+        self.assertEqual([f["ruleId"] for f in findings],
+                         [ev.PASSWORD_SPRAY, ev.LOGON_AFTER_BURST])
+        self.assertTrue(findings[1]["evidence"]["passwordSpraying"])
+        for row in (logon(4624, 20, 100, ip="203.0.113.9"),
+                    logon(4624, 20, 100, ip="-")):
+            self.assertEqual(rules(scan(self.rows(6) + [row])),
+                             [ev.PASSWORD_SPRAY])
 
 
 class ScanTests(unittest.TestCase):
