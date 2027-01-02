@@ -85,13 +85,51 @@ class IndicatorIndex:
         return findings, summary
 
 
-def main():
+def check_list(lines):
+    """Check format only, without echoing indicators or trusting their origin."""
+    seen = set()
+    counts = dict.fromkeys(RULES, 0)
+    duplicates = invalid = 0
+    bad_lines = []
+    for number, raw in enumerate(lines, 1):
+        if not raw.strip() or raw.lstrip().startswith('#'):
+            continue
+        try:
+            item = canonical(raw)
+        except ValueError:
+            invalid += 1
+            if len(bad_lines) < 10:
+                bad_lines.append(number)
+            continue
+        if item in seen:
+            duplicates += 1
+        else:
+            seen.add(item)
+            counts[item.partition(':')[0]] += 1
+    return dict(valid=bool(seen) and not invalid, unique=len(seen), counts=counts,
+                duplicates=duplicates, invalid=invalid, firstInvalidLines=bad_lines)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description='Compare local indicator and observation lists')
     parser.add_argument('indicators', type=Path)
-    parser.add_argument('observations', type=Path)
+    parser.add_argument('observations', nargs='?', type=Path)
+    parser.add_argument('--check', action='store_true',
+                        help='validate list format and report counts only; does not assess trust')
     parser.add_argument('--device', default='offline')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.check and args.observations is not None:
+        parser.error('--check takes only an indicator list')
+    if not args.check and args.observations is None:
+        parser.error('provide observations or use --check')
     try:
+        if args.check:
+            with args.indicators.open(encoding='utf-8-sig') as lines:
+                report = check_list(lines)
+            print(json.dumps(report))
+            if not report['valid']:
+                parser.exit(1)
+            return
         index = IndicatorIndex.load(args.indicators)
         with args.observations.open(encoding='utf-8-sig') as lines:
             rows, summary = index.collect(args.device, lines, scan_id=str(uuid4()),
