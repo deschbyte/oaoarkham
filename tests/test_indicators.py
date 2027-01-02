@@ -44,6 +44,28 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(summary["completedRuleIds"],
                          [RULES["ip"], RULES["domain"]])
 
+    def test_both_checks_failing_is_a_failed_scan(self):
+        denied = ind.CollectorError("denied")
+        findings, summary = collect("network", self.LIST, denied, denied)
+        self.assertEqual(findings, [])
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["completedRuleIds"], [])
+        self.assertEqual(set(summary["errors"]),
+                         {RULES["ip"], RULES["domain"]})
+
+    def test_malformed_address_is_reduced_coverage(self):
+        findings, summary = collect(
+            "network", self.LIST, [{"Address": "nonsense"}, {}, BAD_IP])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(list(summary["reducedCoverage"]), [RULES["ip"]])
+
+    def test_ipv6_zone_is_not_malformed(self):
+        findings, summary = collect(
+            "network", ["ip:fe80::1"], [{**BAD_IP, "Address": "fe80::1%12"}])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(summary["status"], "success")
+
     def test_one_failed_check_does_not_hide_the_other(self):
         for broken in (ind.CollectorError("denied"), None, [1]):
             with self.subTest(broken=broken):
@@ -70,6 +92,17 @@ class FileTests(unittest.TestCase):
         self.assertEqual(finding["entities"][0]["id"],
                          "path:" + str(self.path).lower())
         self.assertEqual(len(AlertEngine().process_scan(findings, summary)), 1)
+
+    def test_no_readable_program_is_a_failed_scan(self):
+        for programs in ([str(self.path) + ".missing"], []):
+            with self.subTest(programs=programs):
+                findings, summary = collect(
+                    "files", self.list, programs=programs)
+                self.assertEqual(findings, [])
+                self.assertEqual(summary["status"], "failed")
+                self.assertEqual(summary["completedRuleIds"], [])
+                self.assertEqual(list(summary["errors"]), [RULES["file"]])
+                self.assertEqual(summary["reducedCoverage"], {})
 
     def test_unreadable_program_is_reported(self):
         findings, summary = collect(

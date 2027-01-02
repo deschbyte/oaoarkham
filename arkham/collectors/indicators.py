@@ -53,7 +53,9 @@ def _rows(data: Any, kind: type) -> List[Any]:
 
 
 def _connections(run: Callable[[str], Any]) -> List[Observation]:
-    return [(f"ip:{row.get('Address')}",
+    # IPv6 link-local addresses end in a zone such as %12, which is not part of
+    # the address.
+    return [(f"ip:{str(row.get('Address')).partition('%')[0]}",
              f"{row.get('Process') or 'unknown program'}, port {row.get('Port')}")
             for row in _rows(run(CONNECTION_COMMAND), dict)]
 
@@ -87,6 +89,8 @@ def collect(
             except OSError:
                 reduced[RULES["file"]] = (
                     "Reduced coverage, some running programs could not be read")
+        if not found:
+            raise CollectorError("no running program could be read")
         return found
 
     checks = {"network": (("ip", _connections), ("domain", _names)),
@@ -96,13 +100,20 @@ def collect(
             observations = observe(run)
         except CollectorError as exc:
             errors[RULES[kind]] = str(exc)
+            reduced.pop(RULES[kind], None)
             continue
         completed.append(RULES[kind])
         for raw, place in observations:
             try:
                 places = seen.setdefault(canonical(raw), [])
             except ValueError:
-                continue  # such as _ldap._tcp names, which no list can contain
+                # DNS names such as _ldap._tcp are normal, and no list can
+                # contain them. An unusable address is a real gap.
+                if kind == "ip":
+                    reduced[RULES[kind]] = (
+                        "Reduced coverage, some connection addresses "
+                        "could not be read")
+                continue
             if place not in places and len(places) < MAX_PLACES:
                 places.append(place)
 
