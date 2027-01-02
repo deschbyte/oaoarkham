@@ -14,13 +14,15 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from ..ioc import RULES as IOC_RULES, IndicatorIndex, canonical
 from .protection_status import CollectorError, run_powershell
 
 SECURITY = "Security"
 POWERSHELL = "Microsoft-Windows-PowerShell/Operational"
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
 DEFENDER = "Microsoft-Windows-Windows Defender/Operational"
-LOGS = {SECURITY: (1102, 4624, 4625, 4688), POWERSHELL: (4104,), SYSMON: (1,),
+LOGS = {SECURITY: (1102, 4624, 4625, 4688), POWERSHELL: (4104,),
+        SYSMON: (1, 22),
         DEFENDER: (1116, 1117, 1118, 1119)}
 
 MAX_EVENTS = 1000  # per read; a scan keeps reading until the log is finished
@@ -66,7 +68,11 @@ RULES = {
     PUA_FOUND: ("high", "", (DEFENDER,)),
 }
 
-# Rules fed by Defender's verdicts. Every other rule is "behavior".
+# Shared with the DNS cache check in indicators.py, which reports its coverage.
+LISTED_DOMAIN = IOC_RULES["domain"]
+LISTED_DOMAIN_RULE = ("medium", "", (SYSMON,))
+
+# Rules fed by Defender's verdicts. The rest are "behavior" or "ioc".
 CATEGORIES = {MALWARE_FOUND: "malware", THREAT_NOT_REMOVED: "malware",
               PUA_FOUND: "pua"}
 DEFENDER_ACTIONS = {"1": "cleaned", "2": "quarantined", "3": "removed",
@@ -492,7 +498,25 @@ def check_logon(event: Dict[str, Any], logons: Logons) -> List[Hit]:
         "sourceAddress": address, "logonType": logon_type})]
 
 
-def check_event(event: Dict[str, Any], logons: Logons) -> List[Hit]:
+def check_lookup(event: Dict[str, Any],
+                 index: Optional[IndicatorIndex]) -> List[Hit]:
+    """Match one Sysmon DNS lookup against the known-bad list, if there is one."""
+    data = event["data"]
+    try:
+        domain = canonical("domain:" + data.get("QueryName", ""))
+    except ValueError:
+        return []  # such as single-word names, which no list can contain
+    if index is None or domain not in index.values:
+        return []
+    return [(LISTED_DOMAIN, domain, _users(data.get("User", "")),
+             {"match": "exact", "indicator": domain,
+              "seenIn": [data.get("Image") or "unknown program"]})]
+
+
+def check_event(event: Dict[str, Any], logons: Logons,
+                index: Optional[IndicatorIndex] = None) -> List[Hit]:
+    if event["id"] == 22:
+        return check_lookup(event, index)
     if event["id"] == 1102:
         who = _account(event["data"], "Subject")
         return [(LOG_CLEARED, "log:security",
@@ -530,6 +554,7 @@ def collect(
     state: Optional[Dict[str, Any]] = None,
     run: Callable[[str], Any] = run_powershell,
     now: Optional[datetime] = None,
+    index: Optional[IndicatorIndex] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
     """Return (findings, scan summary, next state).
 
@@ -575,7 +600,7 @@ def collect(
                 event_id = (f"{log}:{event['record']}:"
                             f"{_timestamp(event['time'])}")
                 for rule, resource, entities, evidence in check_event(
-                        event, logons):
+                        event, logons, index):
                     hits.append((rule, resource, event_id, event["id"],
                                  event["time"], entities, evidence))
 
@@ -614,7 +639,8 @@ def collect(
     findings = []
     for rule, resource, source_id, event_id, when, entities, evidence in sorted(
             hits, key=lambda hit: hit[4]):
-        confidence, technique, _ = RULES[rule]
+        listed = rule == LISTED_DOMAIN
+        confidence, technique, _ = LISTED_DOMAIN_RULE if listed else RULES[rule]
         findings.append({
             "scanId": scan_id,
             "deviceId": device_id,
@@ -622,9 +648,9 @@ def collect(
             "sourceEventId": source_id,
             # The clock may have been set back since the event.
             "observedAt": _timestamp(min(when, completed_at)),
-            "surface": "endpoint",
-            "category": CATEGORIES.get(rule, "behavior"),
-            "detectionMethod": ("signature" if rule in CATEGORIES
+            "surface": "network" if listed else "endpoint",
+            "category": "ioc" if listed else CATEGORIES.get(rule, "behavior"),
+            "detectionMethod": ("signature" if listed or rule in CATEGORIES
                                 else "behavioral"),
             "ruleId": rule,
             "resourceId": resource,
