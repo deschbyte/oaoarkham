@@ -41,12 +41,14 @@ def logon(event_id, record, seconds_ago, user="eve", ip="203.0.113.5", **data):
                  TargetDomainName="PC", IpAddress=ip, LogonType="3", **data)
 
 
-def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None):
+def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None,
+         defender=()):
     """Scan fake logs in pages. A row's position stands in for its record ID.
 
     `fail_on` makes that read of the Security log fail, counting from 1.
     """
-    rows = {ev.SECURITY: security, ev.POWERSHELL: powershell, ev.SYSMON: sysmon}
+    rows = {ev.SECURITY: security, ev.POWERSHELL: powershell, ev.SYSMON: sysmon,
+            ev.DEFENDER: defender}
     reads = []
 
     def run(command):
@@ -318,6 +320,65 @@ class SprayTests(unittest.TestCase):
                     logon(4624, 20, 100, ip="-")):
             self.assertEqual(rules(scan(self.rows(6) + [row])),
                              [ev.PASSWORD_SPRAY])
+
+
+def detection(event_id, record=1, seconds_ago=60, name="Trojan:Win32/Test",
+              guid="{ABC-1}", **fields):
+    return event(event_id, record, seconds_ago, **{
+        "Detection ID": guid, "Threat Name": name, "Category ID": "8",
+        "Severity Name": "Severe", "Path": "file:_C:\\Temp\\bad.exe",
+        "Detection User": "PC\\eve", **fields})
+
+
+class DefenderTests(unittest.TestCase):
+    def process(self, engine, rows, state=STATE):
+        findings, summary, state = scan(defender=rows, state=state)
+        return engine.process_scan(findings, summary), state
+
+    def test_malware_is_one_high_alert_with_the_result(self):
+        engine = AlertEngine()
+        aid, = self.process(engine, [
+            detection(1116), detection(1117, 2, 50, **{"Action ID": "2"})])[0]
+        alert = engine.alerts[aid]
+        self.assertEqual(alert["ruleId"], ev.MALWARE_FOUND)
+        self.assertEqual(alert["severity"], "high")
+        self.assertEqual(alert["evidence"]["outcome"], "quarantined")
+        self.assertIn({"id": "path:c:\\temp\\bad.exe", "role": "target"},
+                      alert["entities"])
+
+    def test_pua_is_medium_by_name_or_category(self):
+        for row in (detection(1116, name="PUA:Win32/Test"),
+                    detection(1116, name="App", **{"Category ID": "27"})):
+            engine = AlertEngine()
+            aid, = self.process(engine, [row])[0]
+            self.assertEqual(engine.alerts[aid]["category"], "pua")
+            self.assertEqual(engine.alerts[aid]["severity"], "medium")
+
+    def test_failed_clean_up_in_a_later_scan_notifies_again(self):
+        engine = AlertEngine()
+        rows = [detection(1116)]
+        first, state = self.process(engine, rows)
+        engine.acknowledge(first[0])
+        rows.append(detection(1119, 2, 30, **{"Error Description": "denied"}))
+        aid, = self.process(engine, rows, state)[0]
+        alert = engine.alerts[aid]
+        self.assertEqual(alert["ruleId"], ev.THREAT_NOT_REMOVED)
+        self.assertEqual(alert["evidence"]["error"], "denied")
+        self.assertEqual(len(engine.incidents), 1)
+
+    def test_separate_detections_are_separate_alerts(self):
+        ids, _ = self.process(AlertEngine(), [
+            detection(1116), detection(1116, 2, guid="{ABC-2}")])
+        self.assertEqual(len(ids), 2)
+
+    def test_incomplete_event_still_alerts(self):
+        finding, = scan(defender=[event(1116, 7)])[0]
+        self.assertEqual(finding["resourceId"], "detection:record-7")
+        self.assertEqual(finding["evidence"]["threatName"], "unknown threat")
+
+    def test_unreadable_defender_log_is_an_error(self):
+        summary = scan(defender=ev.CollectorError("denied"))[1]
+        self.assertEqual(set(summary["errors"]), set(ev.CATEGORIES))
 
 
 class ScanTests(unittest.TestCase):
