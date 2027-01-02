@@ -14,8 +14,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from arkham import baseline, runner  # noqa: E402
 from arkham.collectors import event_log as ev  # noqa: E402
+from arkham.collectors import indicators as ind  # noqa: E402
 from arkham.collectors import persistence as p  # noqa: E402
 from arkham.collectors import protection_status as ps  # noqa: E402
+from arkham.ioc import RULES as IOC_RULES  # noqa: E402
 
 NOW = datetime(2027, 1, 1, 15, 0, tzinfo=timezone.utc)
 LOG_CLEARED = (
@@ -53,6 +55,10 @@ class Machine:
                               "RunLevel": "Highest", "Actions": "a.exe"}],
             p.STARTUP_COMMAND: list(self.startup),
             p.ADMIN_COMMAND: [{"Sid": "S-1-5-21-1-500", "Name": "admin"}],
+            ind.CONNECTION_COMMAND: [
+                {"Address": "203.0.113.5", "Port": 443, "Process": "evil"}],
+            ind.DNS_COMMAND: [],
+            ind.PROGRAM_COMMAND: [],
         }
         if command in fixed:
             return fixed[command]
@@ -217,6 +223,36 @@ class ScanTests(RunnerCase):
                 self.assertEqual(path.read_text(encoding="utf-8"), "{}")
                 path.write_text(good, encoding="utf-8")
 
+    def write_list(self, text):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "indicators.txt").write_text(text, encoding="utf-8")
+
+    def test_known_bad_address_alerts_once(self):
+        self.write_list("# my list\nip:203.0.113.5\n")
+        result = self.scan()
+        alert, = result["alerts"]
+        self.assertEqual(alert["ruleId"], IOC_RULES["ip"])
+        self.assertIn("evil, port 443", runner.describe(alert))
+        self.assertEqual(result["coverage"]["indicators"], {})
+        runner.change_alert(self.folder, "ack", alert["alertId"])
+        self.assertEqual(self.scan()["alerts"], [])
+
+    def test_missing_or_broken_list_is_a_warning(self):
+        self.machine.firewall = "False"
+        result = self.scan()
+        self.assertEqual(len(result["alerts"]), 1)
+        self.assertIn("there is no list", str(result["coverage"]["indicators"]))
+        self.write_list("ip:203.0.113.5\nnot an indicator\n")
+        result = self.scan()
+        self.assertEqual(result["alerts"], [])
+        self.assertIn("line 2", str(result["coverage"]["indicators"]))
+
+    def test_quick_checks_skip_hashing_programs(self):
+        self.write_list("ip:203.0.113.5\n")
+        self.scan(parts=runner.QUICK_PARTS)
+        self.assertIn(ind.CONNECTION_COMMAND, self.machine.commands)
+        self.assertNotIn(ind.PROGRAM_COMMAND, self.machine.commands)
+
     def test_only_one_command_at_a_time(self):
         with mock.patch.object(runner, "LOCK_WAIT_SECONDS", 0):
             with runner.locked(self.folder):
@@ -273,7 +309,8 @@ class CommandTests(RunnerCase):
         self.assertNotIn("...", text)
 
     def test_every_rule_has_a_title(self):
-        rules = set(ev.RULES) | {r[0] for r in p.RULES.values()}
+        rules = (set(ev.RULES) | {r[0] for r in p.RULES.values()}
+                 | set(IOC_RULES.values()))
         self.assertEqual(set(runner.TITLES), rules | set(runner.STATE_RULES))
 
     def test_watch_runs_full_then_events_only(self):
