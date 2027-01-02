@@ -8,6 +8,9 @@
                                         as normal and resolve its alert
     python -m arkham resolve ID         close an alert
 
+To match known-bad files, addresses and domains, put a list you trust in
+indicators.txt in the data folder. See ioc.py for the format.
+
 Arkham only reads from Windows. It writes to its own data folder, which holds
 evidence such as account names and command lines in plain text.
 """
@@ -27,8 +30,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from . import baseline
 from .alert_store import StoredAlertEngine
-from .collectors import event_log, persistence, protection_status
+from .collectors import event_log, indicators, persistence, protection_status
 from .collectors.protection_status import run_powershell
+from .ioc import IndicatorIndex
 
 try:
     import msvcrt
@@ -39,7 +43,8 @@ except ImportError:  # not Windows
 STATE_RULES = (protection_status.RULE_REALTIME,
                protection_status.RULE_DEFINITIONS,
                protection_status.RULE_FIREWALL)
-PARTS = ("protection", "persistence", "events")
+QUICK_PARTS = ("events", "network")  # checked every minute by watch
+PARTS = ("protection", "persistence", "files") + QUICK_PARTS
 EVENT_SECONDS = 60
 FULL_SECONDS = 900
 LOCK_WAIT_SECONDS = 60
@@ -66,6 +71,9 @@ TITLES = {
     "ARK-MAL-001": "Defender found malware",
     "ARK-MAL-002": "Defender could not clean up malware",
     "ARK-PUA-001": "Defender found a potentially unwanted app",
+    "ARK-IOC-001": "A running program is on your known-bad list",
+    "ARK-IOC-002": "Connection to an address on your known-bad list",
+    "ARK-IOC-003": "A domain on your known-bad list was looked up",
 }
 HIDDEN_EVIDENCE = {"eventId", "eventTime", "baselineKind", "changedFields"}
 
@@ -213,6 +221,27 @@ def scan(
                 coverage["events"]["The Security log usually needs PowerShell "
                                    "to be run as administrator"] = []
 
+        wanted = [part for part in ("network", "files") if part in parts]
+        if wanted:
+            # A missing or broken list must not stop the other checks.
+            path = folder / "indicators.txt"
+            coverage["indicators"] = {}
+            try:
+                index = IndicatorIndex.load(path)
+            except FileNotFoundError:
+                wanted = []
+                coverage["indicators"][
+                    f"Known-bad matching is off, there is no list at {path}"] = []
+            except (OSError, ValueError) as exc:
+                wanted = []
+                coverage["indicators"][
+                    f"Known-bad matching is off, cannot use {path}: {exc}"] = []
+            for part in wanted:
+                findings, summary = indicators.collect(
+                    device_id, index, part, run=run, now=now)
+                notify += engine.process_scan(findings, summary)
+                coverage[part] = _coverage(summary)
+
         return {
             "alerts": [engine.alerts[aid] for aid in dict.fromkeys(notify)],
             "open": sum(a["status"] == "open" for a in engine.alerts.values()),
@@ -336,7 +365,7 @@ def _print_learned(rules: List[str]) -> None:
 def watch(folder: Path, device_id: str, history: bool,
           run: Callable[[str], Any],
           sleep: Callable[[float], None] = time.sleep) -> None:
-    """Check event logs every minute and everything else every 15 minutes."""
+    """Check events and connections every minute, the rest every 15 minutes."""
     print("Watching. Press Ctrl+C to stop.", flush=True)
     next_full = time.monotonic()
     shown: Dict[str, Dict[str, List[str]]] = {}
@@ -344,7 +373,7 @@ def watch(folder: Path, device_id: str, history: bool,
         full = time.monotonic() >= next_full
         try:
             # State is reloaded each time, so ack works from another window.
-            result = scan(folder, device_id, PARTS if full else ("events",),
+            result = scan(folder, device_id, PARTS if full else QUICK_PARTS,
                           history, run)
         except (Busy, OSError) as exc:
             print(f"This check failed and will be retried: {_clean(exc)}")
