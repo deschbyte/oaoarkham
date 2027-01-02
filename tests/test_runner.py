@@ -103,7 +103,8 @@ class ScanTests(RunnerCase):
         self.machine.add_startup("new")
         alert, = self.scan()["alerts"]
         self.assertEqual(self.scan()["alerts"], [])
-        runner.change_alert(self.folder, "accept", alert["alertId"][:8])
+        runner.change_alert(self.folder, "accept", alert["alertId"][:8],
+                            runner.review_code(alert))
         self.assertEqual(self.alerts()[alert["alertId"]]["status"], "resolved")
         self.assertEqual(self.scan()["alerts"], [])
         self.machine.startup[0]["Command"] = "evil.exe"
@@ -114,8 +115,46 @@ class ScanTests(RunnerCase):
         self.machine.add_startup("new")
         alert, = self.scan()["alerts"]
         self.machine.startup[0]["Command"] = "swapped.exe"
-        runner.change_alert(self.folder, "accept", alert["alertId"])
+        runner.change_alert(self.folder, "accept", alert["alertId"],
+                            runner.review_code(alert))
         self.assertEqual(len(self.scan()["alerts"]), 1)
+
+    def test_accept_refuses_a_value_that_was_not_reviewed(self):
+        self.scan()
+        self.machine.add_startup("new")
+        alert, = self.scan()["alerts"]
+        aid, reviewed = alert["alertId"], runner.review_code(alert)
+        self.assertIn(reviewed, runner.describe(alert))
+        self.machine.startup[0]["Command"] = "swapped.exe"
+        self.scan()
+        before = (self.folder / "baseline.json").read_bytes()
+        for code in (reviewed, ""):
+            with self.assertRaises(runner.ArkhamError):
+                runner.change_alert(self.folder, "accept", aid, code)
+        self.assertEqual((self.folder / "baseline.json").read_bytes(), before)
+        current = self.alerts()[aid]
+        self.assertEqual(current["status"], "open")
+        runner.change_alert(self.folder, "accept", aid,
+                            runner.review_code(current))
+        self.assertEqual(self.scan()["alerts"], [])
+
+    def test_accept_can_be_retried_if_saving_the_alert_fails(self):
+        self.scan()
+        self.machine.add_startup("new")
+        alert, = self.scan()["alerts"]
+        aid, code = alert["alertId"], runner.review_code(alert)
+        with mock.patch.object(runner.StoredAlertEngine, "save",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                runner.change_alert(self.folder, "accept", aid, code)
+        saved = baseline.load(str(self.folder / "baseline.json"))
+        self.assertIn(alert["resourceId"],
+                      saved[alert["evidence"]["baselineKind"]])
+        self.assertEqual(self.alerts()[aid]["status"], "open")
+        self.assertEqual(self.scan()["alerts"], [])
+        runner.change_alert(self.folder, "accept", aid, code)
+        self.assertEqual(self.alerts()[aid]["status"], "resolved")
+        self.assertEqual(self.scan()["alerts"], [])
 
     def test_protection_alert_resolves_itself(self):
         self.machine.firewall = "False"
@@ -195,7 +234,7 @@ class CommandTests(RunnerCase):
         self.machine.firewall = "False"
         self.main("scan")
         aid, = self.alerts()
-        for args in (("ack", "zzzz"), ("ack", ""), ("accept", aid)):
+        for args in (("ack", "zzzz"), ("ack", ""), ("accept", aid, "x")):
             with self.subTest(args=args):
                 code, _, err = self.main(*args)
                 self.assertEqual(code, 1)
@@ -208,6 +247,15 @@ class CommandTests(RunnerCase):
         text = runner.describe(alert)
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\r", text)
+
+    def test_changes_that_can_be_accepted_are_shown_in_full(self):
+        self.scan()
+        command = "a.exe " + "x" * 5000 + "\x1b --hidden-at-the-end"
+        self.machine.add_startup("long", command)
+        alert, = self.scan()["alerts"]
+        text = runner.describe(alert)
+        self.assertIn("x" * 5000 + "\\x1b --hidden-at-the-end", text)
+        self.assertNotIn("...", text)
 
     def test_every_rule_has_a_title(self):
         rules = set(ev.RULES) | {r[0] for r in p.RULES.values()}

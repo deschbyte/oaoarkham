@@ -4,7 +4,7 @@
     python -m arkham watch [--history]  keep checking until Ctrl+C
     python -m arkham alerts             list alerts that are not resolved
     python -m arkham ack ID             keep an alert, but stop repeating it
-    python -m arkham accept ID          mark a service/task/startup/admin change
+    python -m arkham accept ID CODE     mark a service/task/startup/admin change
                                         as normal and resolve its alert
     python -m arkham resolve ID         close an alert
 
@@ -13,6 +13,7 @@ evidence such as account names and command lines in plain text.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -229,7 +230,16 @@ def _find(engine: StoredAlertEngine, prefix: str) -> Dict[str, Any]:
     return matches[0]
 
 
-def change_alert(folder: Path, action: str, prefix: str) -> str:
+def review_code(alert: Dict[str, Any]) -> str:
+    """Identify the exact value an alert shows. Later scans can replace it."""
+    evidence = alert["evidence"]
+    value = json.dumps([evidence["baselineKind"], alert["resourceId"],
+                        evidence["after"]], sort_keys=True)
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def change_alert(folder: Path, action: str, prefix: str,
+                 code: str = "") -> str:
     """Apply ack, accept or resolve, and return a message."""
     with locked(folder):
         engine = open_engine(folder)
@@ -243,6 +253,10 @@ def change_alert(folder: Path, action: str, prefix: str) -> str:
             if not persistent:
                 raise ArkhamError("only service, task, startup and "
                                   "administrator changes can be accepted")
+            if code.strip().lower() != review_code(alert):
+                raise ArkhamError(
+                    "that code does not match. The item may have changed since "
+                    "you reviewed it. Run alerts and check it again")
             # Accept what the alert showed, not whatever is there now, so a
             # later change to the same item is still reported.
             kind = alert["evidence"]["baselineKind"]
@@ -261,30 +275,41 @@ def change_alert(folder: Path, action: str, prefix: str) -> str:
         return f"Resolved {aid[:8]}.{note}"
 
 
-def _clean(value: Any, limit: int = 300) -> str:
+def _clean(value: Any, limit: Optional[int] = 300) -> str:
     """One safe line. Names and commands come from the machine being checked,
-    so control characters could otherwise rewrite what the terminal shows."""
+    so control characters could otherwise rewrite what the terminal shows.
+    They are printed as escape codes, so nothing is hidden."""
     if isinstance(value, dict):
         value = ", ".join(f"{k}: {v}" for k, v in value.items())
     elif isinstance(value, list):
         value = ", ".join(str(item) for item in value)
-    text = "".join(c if c.isprintable() else " " for c in str(value))
-    return text if len(text) <= limit else text[:limit] + "..."
+    text = "".join(c if c.isprintable() else
+                   c.encode("unicode_escape").decode("ascii")
+                   for c in str(value))
+    if limit is None or len(text) <= limit:
+        return text
+    return text[:limit] + "..."
 
 
 def describe(alert: Dict[str, Any]) -> str:
     rule = alert["ruleId"]
+    # A change that can be accepted must be shown in full, never cut off.
+    acceptable = alert["source"] == "arkham-persistence"
+    limit = None if acceptable else 300
     lines = [
         f"[{alert['severity'].upper()}] {TITLES.get(rule, rule)}",
         f"  ID: {alert['alertId'][:8]}  Rule: {rule}  Status: {alert['status']}",
-        f"  Item: {_clean(alert['resourceId'])}",
+        f"  Item: {_clean(alert['resourceId'], limit)}",
         f"  Seen: {alert['firstSeen']} to {alert['lastSeen']}",
     ]
     if alert.get("incidentId"):
         lines.append(f"  Linked incident: {alert['incidentId'][:8]}")
     for name, value in alert["evidence"].items():
         if name not in HIDDEN_EVIDENCE and value not in (None, "", [], {}):
-            lines.append(f"  {_clean(name)}: {_clean(value)}")
+            lines.append(f"  {_clean(name)}: {_clean(value, limit)}")
+    if acceptable:
+        lines.append(f"  If this is expected: accept {alert['alertId'][:8]} "
+                     f"{review_code(alert)}")
     return "\n".join(lines)
 
 
@@ -353,6 +378,8 @@ def main(argv: Optional[Sequence[str]] = None,
                        ("resolve", "close an alert")):
         command = commands.add_parser(name, help=text)
         command.add_argument("id", help="start of the alert ID")
+        if name == "accept":
+            command.add_argument("code", help="code shown with the alert")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -377,7 +404,8 @@ def main(argv: Optional[Sequence[str]] = None,
             _print_alerts(alerts)
             print(f"{len(alerts)} unresolved alerts.")
         else:
-            print(change_alert(args.data_dir, args.command, args.id))
+            print(change_alert(args.data_dir, args.command, args.id,
+                               getattr(args, "code", "")))
     except KeyboardInterrupt:
         print("Stopped.")
     except (ArkhamError, baseline.BaselineError, OSError, ValueError) as exc:
