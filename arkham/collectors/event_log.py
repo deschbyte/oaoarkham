@@ -1,4 +1,4 @@
-"""Reads new Windows events and flags suspicious logons, processes and scripts.
+"""Reads new Windows events: logons, processes, scripts, Defender detections.
 
 Read-only. The Security log needs administrator rights. Process launches are
 only seen if Windows process auditing or Sysmon is on, and command lines only if
@@ -19,7 +19,9 @@ from .protection_status import CollectorError, run_powershell
 SECURITY = "Security"
 POWERSHELL = "Microsoft-Windows-PowerShell/Operational"
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
-LOGS = {SECURITY: (1102, 4624, 4625, 4688), POWERSHELL: (4104,), SYSMON: (1,)}
+DEFENDER = "Microsoft-Windows-Windows Defender/Operational"
+LOGS = {SECURITY: (1102, 4624, 4625, 4688), POWERSHELL: (4104,), SYSMON: (1,),
+        DEFENDER: (1116, 1117, 1118, 1119)}
 
 MAX_EVENTS = 1000  # per read; a scan keeps reading until the log is finished
 BURST_COUNT = 10
@@ -42,6 +44,9 @@ DEFENDER_OFF = "ARK-BEH-017"
 AMSI_BYPASS = "ARK-BEH-018"
 DOWNLOAD_RUN = "ARK-BEH-019"
 PASSWORD_SPRAY = "ARK-BEH-020"
+MALWARE_FOUND = "ARK-MAL-001"
+THREAT_NOT_REMOVED = "ARK-MAL-002"
+PUA_FOUND = "ARK-PUA-001"
 
 # rule: (confidence, ATT&CK technique, logs that can feed it)
 RULES = {
@@ -56,7 +61,18 @@ RULES = {
     AMSI_BYPASS: ("high", "T1562.001", (POWERSHELL,)),
     DOWNLOAD_RUN: ("medium", "T1059.001", (POWERSHELL,)),
     PASSWORD_SPRAY: ("medium", "T1110.003", (SECURITY,)),
+    MALWARE_FOUND: ("high", "", (DEFENDER,)),
+    THREAT_NOT_REMOVED: ("high", "", (DEFENDER,)),
+    PUA_FOUND: ("high", "", (DEFENDER,)),
 }
+
+# Rules fed by Defender's verdicts. Every other rule is "behavior".
+CATEGORIES = {MALWARE_FOUND: "malware", THREAT_NOT_REMOVED: "malware",
+              PUA_FOUND: "pua"}
+DEFENDER_ACTIONS = {"1": "cleaned", "2": "quarantined", "3": "removed",
+                    "6": "allowed", "9": "no action", "10": "blocked"}
+PUA_CATEGORY = "27"
+MAX_PATHS = 20
 
 # Windows status codes for failed logons.
 FAILURE_REASONS = {
@@ -246,6 +262,46 @@ def check_script(event: Dict[str, Any]) -> List[Hit]:
                          {"scriptPath": event["data"].get("Path", ""),
                           "excerpt": _excerpt(text, match.start())}))
     return hits
+
+
+def check_detection(event: Dict[str, Any]) -> List[Hit]:
+    """Turn Defender's detection and clean-up events into findings.
+
+    Events about one detection share its ID, so the clean-up result updates the
+    first alert. A failed clean-up of malware also gets an alert of its own.
+    """
+    data = {key: value.strip() for key, value in event["data"].items()}
+    name = data.get("Threat Name") or "unknown threat"
+    path = data.get("Path", "")
+    pua = (data.get("Category ID") == PUA_CATEGORY
+           or name.lower().startswith("pua"))
+    failed = event["id"] in (1118, 1119)
+    if failed:
+        outcome = "clean-up failed"
+    elif event["id"] == 1116:
+        outcome = "found, no result recorded yet"
+    else:
+        outcome = DEFENDER_ACTIONS.get(data.get("Action ID", ""),
+                                       "action taken")
+
+    entities = _users(data.get("Detection User", ""))
+    for part in path.split(";")[:MAX_PATHS]:
+        kind, _, location = part.strip().partition(":_")
+        entity = {"id": f"path:{location.strip().lower()}", "role": "target"}
+        if kind == "file" and location.strip() and entity not in entities:
+            entities.append(entity)
+    detection = data.get("Detection ID") or f"record-{event['record']}"
+    evidence = {
+        "threatName": name, "outcome": outcome,
+        "defenderSeverity": data.get("Severity Name", ""),
+        "defenderCategory": data.get("Category Name", ""),
+        "path": _excerpt(path), "process": data.get("Process Name", ""),
+        "error": data.get("Error Description", "") if failed else ""}
+    rules = [PUA_FOUND if pua else MALWARE_FOUND]
+    if failed and not pua:
+        rules.append(THREAT_NOT_REMOVED)
+    return [(rule, f"detection:{detection.lower()}", entities, evidence)
+            for rule in rules]
 
 
 def _failure_reason(data: Dict[str, str]) -> str:
@@ -444,6 +500,8 @@ def check_event(event: Dict[str, Any], logons: Logons) -> List[Hit]:
                  {"clearedBy": who})]
     if event["id"] in (4624, 4625):
         return check_logon(event, logons)
+    if event["id"] in LOGS[DEFENDER]:
+        return check_detection(event)
     if event["id"] == 4104:
         return check_script(event)
     return check_process(event)
@@ -565,8 +623,9 @@ def collect(
             # The clock may have been set back since the event.
             "observedAt": _timestamp(min(when, completed_at)),
             "surface": "endpoint",
-            "category": "behavior",
-            "detectionMethod": "behavioral",
+            "category": CATEGORIES.get(rule, "behavior"),
+            "detectionMethod": ("signature" if rule in CATEGORIES
+                                else "behavioral"),
             "ruleId": rule,
             "resourceId": resource,
             "entities": entities,

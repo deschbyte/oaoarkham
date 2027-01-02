@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import re
 import sys
@@ -30,6 +31,7 @@ class Machine:
         self.firewall = "True"
         self.startup = []
         self.security = []
+        self.defender = []
         self.denied = set()
         self.commands = []
 
@@ -57,7 +59,8 @@ class Machine:
         log = next(name for name in ev.LOGS if f"'{name}'" in command)
         if log in self.denied:
             raise ps.CollectorError("denied")
-        rows = self.security if log == ev.SECURITY else []
+        rows = {ev.SECURITY: self.security,
+                ev.DEFENDER: self.defender}.get(log, [])
         after = re.search(r"\$after=\[long\](\d+)", command)
         page = rows[int(after.group(1)):] if after else []
         return {"Newest": len(rows), "Last": len(rows) if page else 0,
@@ -179,6 +182,18 @@ class ScanTests(RunnerCase):
         self.folder = self.folder.parent / "other"
         alert, = self.scan(history=True)["alerts"]
         self.assertEqual(alert["ruleId"], ev.LOG_CLEARED)
+
+    def test_history_reads_a_log_added_by_an_update(self):
+        self.scan()
+        path = self.folder / "events.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        del state["cursors"][ev.DEFENDER]
+        path.write_text(json.dumps(state), encoding="utf-8")
+        self.machine.defender = [LOG_CLEARED.replace("1102", "1116")]
+        self.machine.security = []
+        alert, = self.scan(history=True)["alerts"]
+        self.assertEqual(alert["ruleId"], ev.MALWARE_FOUND)
+        self.assertIn("Defender found malware", runner.describe(alert))
 
     def test_events_are_read_again_if_alerts_were_not_saved(self):
         self.scan()

@@ -63,6 +63,9 @@ TITLES = {
     "ARK-BEH-018": "A script may be bypassing malware scanning",
     "ARK-BEH-019": "A script downloaded and ran code",
     "ARK-BEH-020": "One source tried many accounts",
+    "ARK-MAL-001": "Defender found malware",
+    "ARK-MAL-002": "Defender could not clean up malware",
+    "ARK-PUA-001": "Defender found a potentially unwanted app",
 }
 HIDDEN_EVIDENCE = {"eventId", "eventTime", "baselineKind", "changedFields"}
 
