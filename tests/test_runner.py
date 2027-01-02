@@ -34,6 +34,7 @@ class Machine:
         self.startup = []
         self.security = []
         self.defender = []
+        self.sysmon = []
         self.denied = set()
         self.commands = []
 
@@ -65,7 +66,7 @@ class Machine:
         log = next(name for name in ev.LOGS if f"'{name}'" in command)
         if log in self.denied:
             raise ps.CollectorError("denied")
-        rows = {ev.SECURITY: self.security,
+        rows = {ev.SECURITY: self.security, ev.SYSMON: self.sysmon,
                 ev.DEFENDER: self.defender}.get(log, [])
         after = re.search(r"\$after=\[long\](\d+)", command)
         page = rows[int(after.group(1)):] if after else []
@@ -236,6 +237,15 @@ class ScanTests(RunnerCase):
         self.assertEqual(result["coverage"]["indicators"], {})
         runner.change_alert(self.folder, "ack", alert["alertId"])
         self.assertEqual(self.scan()["alerts"], [])
+
+    def test_sysmon_lookup_is_matched(self):
+        self.write_list("domain:bad.example\n")
+        self.scan()
+        self.machine.sysmon = [LOG_CLEARED.replace("1102", "22").replace(
+            "</Event>", '<EventData><Data Name="QueryName">bad.example</Data>'
+            "</EventData></Event>")]
+        alert, = self.scan(parts=("events",))["alerts"]
+        self.assertEqual(alert["ruleId"], IOC_RULES["domain"])
 
     def test_missing_or_broken_list_is_a_warning(self):
         self.machine.firewall = "False"

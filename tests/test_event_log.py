@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from arkham.alerts import AlertEngine  # noqa: E402
 from arkham.collectors import event_log as ev  # noqa: E402
+from arkham.ioc import IndicatorIndex  # noqa: E402
 
 NOW = datetime(2027, 1, 1, 15, 0, tzinfo=timezone.utc)
 STATE = {"cursors": {log: 0 for log in ev.LOGS}, "failures": []}
@@ -42,7 +43,7 @@ def logon(event_id, record, seconds_ago, user="eve", ip="203.0.113.5", **data):
 
 
 def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None,
-         defender=()):
+         defender=(), index=None):
     """Scan fake logs in pages. A row's position stands in for its record ID.
 
     `fail_on` makes that read of the Security log fail, counting from 1.
@@ -65,7 +66,7 @@ def scan(security=(), powershell=(), sysmon=(), state=STATE, fail_on=None,
         page = list(value[after:after + ev.MAX_EVENTS])
         return {"Newest": len(value), "Events": page,
                 "Last": after + len(page) if page else 0}
-    return ev.collect("device-001", state, run=run, now=NOW)
+    return ev.collect("device-001", state, run=run, now=NOW, index=index)
 
 
 def rules(result):
@@ -379,6 +380,33 @@ class DefenderTests(unittest.TestCase):
     def test_unreadable_defender_log_is_an_error(self):
         summary = scan(defender=ev.CollectorError("denied"))[1]
         self.assertEqual(set(summary["errors"]), set(ev.CATEGORIES))
+
+
+class LookupTests(unittest.TestCase):
+    LIST = IndicatorIndex(["domain:bad.example"])
+
+    def lookup(self, name, record=1):
+        return event(22, record, QueryName=name, Image="C:\\evil.exe",
+                     User="PC\\eve")
+
+    def test_listed_domain_is_one_medium_alert(self):
+        findings, summary, _ = scan(
+            sysmon=[self.lookup("BAD.example"), self.lookup("bad.example", 2)],
+            index=self.LIST)
+        engine = AlertEngine()
+        aid, = engine.process_scan(findings, summary)
+        alert = engine.alerts[aid]
+        self.assertEqual(alert["ruleId"], ev.LISTED_DOMAIN)
+        self.assertEqual(alert["resourceId"], "domain:bad.example")
+        self.assertEqual(alert["severity"], "medium")
+        self.assertEqual(alert["occurrences"], 2)
+        self.assertEqual(alert["evidence"]["seenIn"], ["C:\\evil.exe"])
+
+    def test_other_lookups_are_quiet(self):
+        rows = [self.lookup(name) for name in
+                ("good.example", "x.bad.example", "printer", "")]
+        self.assertEqual(scan(sysmon=rows, index=self.LIST)[0], [])
+        self.assertEqual(scan(sysmon=[self.lookup("bad.example")])[0], [])
 
 
 class ScanTests(unittest.TestCase):

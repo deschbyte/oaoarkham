@@ -1,0 +1,34 @@
+<!--
+  Sysmon settings for Arkham. Records two things, in this PC's own event log:
+    - every program that starts, with its full command line (event 1)
+    - every DNS lookup made through Windows (event 22)
+
+  Command lines can contain passwords or other private details.
+
+  Install (as administrator):  Sysmon64.exe -i arkham-sysmon.xml
+  Change settings later:       Sysmon64.exe -c arkham-sysmon.xml
+  Uninstall:                   Sysmon64.exe -u
+
+  An empty "exclude" records everything. An empty "include" records nothing.
+-->
+<Sysmon schemaversion="4.22">
+  <HashAlgorithms>sha256</HashAlgorithms>
+  <EventFiltering>
+    <ProcessCreate onmatch="exclude"/>
+    <DnsQuery onmatch="exclude"/>
+
+    <FileCreateTime onmatch="include"/>
+    <NetworkConnect onmatch="include"/>
+    <ProcessTerminate onmatch="include"/>
+    <DriverLoad onmatch="include"/>
+    <ImageLoad onmatch="include"/>
+    <CreateRemoteThread onmatch="include"/>
+    <RawAccessRead onmatch="include"/>
+    <ProcessAccess onmatch="include"/>
+    <FileCreate onmatch="include"/>
+    <RegistryEvent onmatch="include"/>
+    <FileCreateStreamHash onmatch="include"/>
+    <PipeEvent onmatch="include"/>
+    <WmiEvent onmatch="include"/>
+  </EventFiltering>
+</Sysmon>

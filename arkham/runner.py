@@ -192,6 +192,19 @@ def scan(
         learned: List[str] = []
         coverage: Dict[str, Dict[str, List[str]]] = {}
 
+        # A missing or broken list must not stop the other checks.
+        index = None
+        path = folder / "indicators.txt"
+        coverage["indicators"] = {}
+        try:
+            index = IndicatorIndex.load(path)
+        except FileNotFoundError:
+            coverage["indicators"][
+                f"Known-bad matching is off, there is no list at {path}"] = []
+        except (OSError, ValueError) as exc:
+            coverage["indicators"][
+                f"Known-bad matching is off, cannot use {path}: {exc}"] = []
+
         if "protection" in parts:
             findings, summary = protection_status.collect(
                 device_id, run=run, now=now)
@@ -213,7 +226,7 @@ def scan(
                     **{log: 0 for log in event_log.LOGS},
                     **events.get("cursors", {})}}
             findings, summary, events = event_log.collect(
-                device_id, events, run=run, now=now)
+                device_id, events, run=run, now=now, index=index)
             notify += engine.process_scan(findings, summary)
             save_events(folder, events)
             coverage["events"] = _coverage(summary)
@@ -221,22 +234,8 @@ def scan(
                 coverage["events"]["The Security log usually needs PowerShell "
                                    "to be run as administrator"] = []
 
-        wanted = [part for part in ("network", "files") if part in parts]
-        if wanted:
-            # A missing or broken list must not stop the other checks.
-            path = folder / "indicators.txt"
-            coverage["indicators"] = {}
-            try:
-                index = IndicatorIndex.load(path)
-            except FileNotFoundError:
-                wanted = []
-                coverage["indicators"][
-                    f"Known-bad matching is off, there is no list at {path}"] = []
-            except (OSError, ValueError) as exc:
-                wanted = []
-                coverage["indicators"][
-                    f"Known-bad matching is off, cannot use {path}: {exc}"] = []
-            for part in wanted:
+        for part in ("network", "files"):
+            if part in parts and index is not None:
                 findings, summary = indicators.collect(
                     device_id, index, part, run=run, now=now)
                 notify += engine.process_scan(findings, summary)
