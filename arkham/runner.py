@@ -9,6 +9,7 @@
     python -m arkham resolve ID         close an alert
 
     python -m arkham import FILE        load a downloaded threat list
+    python -m arkham test-popup         show an example pop-up
 
 To match known-bad files, addresses and domains, put a list you trust in
 indicators.txt in the data folder. See ioc.py for the format, and feeds.py for
@@ -34,8 +35,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from . import baseline
 from .alert_store import StoredAlertEngine
 from .collectors import event_log, indicators, persistence, protection_status
-from .collectors.protection_status import run_powershell
+from .collectors.protection_status import CollectorError, run_powershell
 from .feeds import import_list, load_lists
+from .notify import message, show
 
 try:
     import msvcrt
@@ -375,6 +377,11 @@ def watch(folder: Path, device_id: str, history: bool,
                 next_full = time.monotonic() + FULL_SECONDS
             _print_learned(result["learned"])
             _print_alerts(result["alerts"])
+            if result["alerts"]:
+                try:
+                    show(*message(result["alerts"], TITLES), run)
+                except CollectorError as exc:
+                    print(f"Could not show a pop-up: {_clean(exc)}")
             for part, reasons in result["coverage"].items():
                 if reasons != shown.get(part, {}):
                     _print_coverage(reasons)
@@ -399,6 +406,7 @@ def main(argv: Optional[Sequence[str]] = None,
             help="on the first run, read existing event logs too")
     command = commands.add_parser("import", help="load a downloaded threat list")
     command.add_argument("file", type=Path, help="the downloaded list")
+    commands.add_parser("test-popup", help="show an example pop-up")
     commands.add_parser("alerts", help="list unresolved alerts")
     for name, text in (("ack", "acknowledge an alert"),
                        ("accept", "mark a change as normal"),
@@ -425,6 +433,13 @@ def main(argv: Optional[Sequence[str]] = None,
             with locked(args.data_dir):
                 count, skipped = import_list(args.data_dir, args.file)
             print(f"Imported {count} known-bad entries, skipped {skipped}.")
+        elif args.command == "test-popup":
+            try:
+                show("Arkham: test", "Pop-ups are working.", run)
+            except CollectorError as exc:
+                raise ArkhamError(f"could not show a pop-up: {exc}") from exc
+            print("Sent a test pop-up. If you did not see one, check Windows "
+                  "notification settings and Do not disturb.")
         elif args.command == "watch":
             watch(args.data_dir, device_id, args.history, run)
         elif args.command == "alerts":

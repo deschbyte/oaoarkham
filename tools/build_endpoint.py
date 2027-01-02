@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = (
     'LICENSE', 'arkham/__main__.py', 'arkham/alert_store.py', 'arkham/alerts.py',
     'arkham/baseline.py', 'arkham/correlation.py', 'arkham/feeds.py', 'arkham/ioc.py',
+    'arkham/notify.py',
     'arkham/runner.py', 'arkham/schema.py', 'arkham/collectors/__init__.py',
     'arkham/collectors/event_log.py', 'arkham/collectors/indicators.py',
     'arkham/collectors/persistence.py', 'arkham/collectors/protection_status.py',
